@@ -77,7 +77,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=50)
     parser.add_argument("--seeds", type=int, default=4)
-    parser.add_argument("--out", default="results/v06/kill_stress.csv")
+    parser.add_argument("--out", default="results/kill_stress.csv")
     args = parser.parse_args()
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     rows = [run(architecture, args.rounds, seed) for seed in range(args.seeds)

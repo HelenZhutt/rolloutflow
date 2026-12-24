@@ -14,13 +14,17 @@ class Supervisor(threading.Thread):
     """
 
     def __init__(self, spawn, workers, transport, shared_locks, reserved, budget_lock,
-                 env_budget, max_restarts, fault_requests, fault_times, trace=False):
+                 env_budget, max_restarts, fault_requests, fault_times, trace=False,
+                 spawn_standby=None, standbys=0):
         super().__init__(daemon=True)
         self.spawn, self.workers, self.transport = spawn, workers, transport
         self.shared_locks, self.budget_lock = shared_locks, budget_lock
         self.reserved, self.env_budget = reserved, env_budget
         self.max_restarts = max_restarts
         self.fault_requests, self.fault_times = fault_requests, fault_times
+        # Idle, fully imported processes: (process, pipe used to assign an Actor).
+        self.spawn_standby = spawn_standby
+        self.standby = [spawn_standby() for _ in range(standbys)]
         self.error = None
         self.events = []
         self.trace = [] if trace else None
@@ -84,7 +88,7 @@ class Supervisor(threading.Thread):
                  "repair_ms": (time.monotonic() - detected) * 1000,
                  "abandoned_locks": sum(locks) + int(ring_repaired),
                  "lost_transitions": int(lost), "baseline": baseline,
-                 "restarted": False, "restart_call_ms": 0.0, "first_insert_s": None}
+                 "restarted": False, "takeover": "", "restart_call_ms": 0.0, "first_insert_s": None}
         self.events.append(event)
         self.fault_requests[actor] = 0
         self.fault_times[actor] = 0.0
@@ -95,10 +99,27 @@ class Supervisor(threading.Thread):
             raise RuntimeError(f"actor {actor} exited with {process.exitcode}; "
                                "restart budget exhausted")
         before = time.monotonic()
-        self.workers[actor] = self.spawn(actor, len([
-            e for e in self.events if e["actor"] == actor]))
+        incarnation = sum(e["actor"] == actor for e in self.events)
+        process = self._activate_standby(actor, incarnation)
+        event["takeover"] = "standby" if process else "cold"
+        self.workers[actor] = process or self.spawn(actor, incarnation)
         event["restart_call_ms"] = (time.monotonic() - before) * 1000
         event["restarted"] = True
+        if process:
+            self.standby.append(self.spawn_standby())
+
+    def _activate_standby(self, actor, incarnation):
+        while self.standby:
+            process, pipe = self.standby.pop(0)
+            try:
+                if process.exitcode is None:
+                    pipe.send((actor, incarnation))
+                    return process
+            except BrokenPipeError:
+                process.join()
+            finally:
+                pipe.close()
+        return None
 
     def _settle_queue(self, actor, quiet_s=0.1):
         """Best effort: let the collector drain rows the dead Actor had sent."""

@@ -1,9 +1,10 @@
-"""Fault-tolerant asynchronous CartPole DQN with replay controls."""
+"""Fault-tolerant asynchronous DQN with replay controls."""
 import argparse
 import copy
 import csv
 import ctypes
 import json
+import math
 import multiprocessing as mp
 import os
 import resource
@@ -20,14 +21,26 @@ from .locks import OwnedLock, StopFlag
 from .supervisor import Supervisor
 from .transport import Batcher, Collector, MODES, Transport
 
-WIDTH = 15
+# name -> (state size, number of discrete actions)
+ENVIRONMENTS = {"CartPole-v1": (4, 2), "Acrobot-v1": (6, 3)}
 WARMUP_ROWS = 512
 ACTOR_PHASES = ("startup", "reserve", "params", "infer", "env", "record", "insert",
                 "pace", "wall", "cpu", "max_rss_mb", "steps")
 LEARNER_PHASES = ("warmup", "sample", "convert", "forward", "backward", "optimizer",
                   "publish", "checkpoint", "drain", "eval")
-SHAPES = [(64, 4), (64,), (64, 64), (64,), (2, 64), (2,)]
-PARAMS = sum(np.prod(shape) for shape in SHAPES)
+
+
+def row_width(state_size):
+    """Row: created, committed, state, action, reward, next state, done, version, actor."""
+    return 2 * state_size + 7
+
+
+WIDTH = row_width(4)
+
+
+def model_shapes(state_size, hidden, actions):
+    return [(hidden, state_size), (hidden,), (hidden, hidden), (hidden,),
+            (actions, hidden), (actions,)]
 
 
 FIELDS = ["mode", "device", "flow_control", "actors", "seed", "step", "elapsed_s",
@@ -38,9 +51,9 @@ FIELDS = ["mode", "device", "flow_control", "actors", "seed", "step", "elapsed_s
           "env_steps_per_s", "updates_per_s"]
 
 
-def unpack(flat):
+def unpack(flat, shapes):
     params, offset = [], 0
-    for shape in SHAPES:
+    for shape in shapes:
         end = offset + int(np.prod(shape))
         params.append(flat[offset:end].reshape(shape))
         offset = end
@@ -50,6 +63,18 @@ def unpack(flat):
 def predict(state, params):
     w1, b1, w2, b2, w3, b3 = params
     return w3 @ np.maximum(w2 @ np.maximum(w1 @ state + b1, 0) + b2, 0) + b3
+
+
+def simulate_work(iterations):
+    """Fixed CPU work standing in for an expensive simulator step.
+
+    Unlike a sleep it needs a core, so its duration grows when processes
+    compete for the CPU, as a real simulator's would.
+    """
+    value = 0.5
+    for _ in range(iterations):
+        value = 0.5 + 0.5 * math.sin(value)
+    return value
 
 
 def _exit_with_parent():
@@ -92,13 +117,25 @@ def warmup_complete(replay, target):
 
 def actor(transport, shared, version, parameter_lock, stop, actor_id, seed,
           base_delay, sampled, reserved, env_budget, budget_lock, flow_policy,
-          fault_requests, fault_times, phases, incarnation):
+          fault_requests, fault_times, phases, incarnation, env_name="CartPole-v1",
+          hidden=64, env_work=0, standby=None):
     clock = time.perf_counter_ns
     born = clock()
     threading.Thread(target=_exit_with_parent, daemon=True).start()
     import gymnasium as gym
 
-    env = gym.make("CartPole-v1")
+    env = gym.make(env_name)
+    state_size, actions = ENVIRONMENTS[env_name]
+    shapes = model_shapes(state_size, hidden, actions)
+    startup = clock() - born
+    if standby is not None:
+        # Imports are done; wait to take over from a failed Actor.
+        while not standby.poll(0.1):
+            if stop.is_set():
+                env.close()
+                return
+        actor_id, incarnation = standby.recv()
+        born = clock()
     # A restarted Actor needs a new stream: reusing the original seed would
     # replay the trajectory prefix that is already stored in the buffer.
     stream = seed + actor_id * 997 + incarnation * 1_000_003
@@ -109,7 +146,7 @@ def actor(transport, shared, version, parameter_lock, stop, actor_id, seed,
     local_version = -1
     steps = 0
     spent = dict.fromkeys(ACTOR_PHASES, 0)
-    spent["startup"] = clock() - born
+    spent["startup"] = startup
 
     def report():
         spent["insert"] = batcher.flush_ns
@@ -138,14 +175,17 @@ def actor(transport, shared, version, parameter_lock, stop, actor_id, seed,
             if steps % 32 == 0 or params is None:
                 with parameter_lock:
                     if version.value != local_version:
-                        params = unpack(np.frombuffer(shared, dtype=np.float32).copy())
+                        params = unpack(np.frombuffer(shared, dtype=np.float32).copy(),
+                                        shapes)
                         local_version = version.value
             t2 = clock()
             epsilon = max(0.05, 1.0 - 0.95 * local_version / 2500)
-            action = (int(rng.integers(0, 2)) if rng.random() < epsilon
+            action = (int(rng.integers(0, actions)) if rng.random() < epsilon
                       else int(predict(state, params).argmax()))
             t3 = clock()
             next_state, reward, terminated, truncated, _ = env.step(action)
+            if env_work:
+                simulate_work(env_work)
             t4 = clock()
             row = np.array([time.monotonic(), 0, *state, action, reward, *next_state,
                             int(terminated), local_version, actor_id], dtype=np.float64)
@@ -207,6 +247,10 @@ def build_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=MODES, default="queue")
     parser.add_argument("--actors", type=int, default=2)
+    parser.add_argument("--env", choices=list(ENVIRONMENTS), default="CartPole-v1")
+    parser.add_argument("--env-work", type=int, default=0,
+                        help="extra CPU loop iterations per environment step")
+    parser.add_argument("--hidden", type=int, default=64, help="units per hidden layer")
     parser.add_argument("--steps", type=int, default=3000)
     parser.add_argument("--env-steps", type=int, default=0,
                         help="fixed global production budget; 0 means unlimited")
@@ -234,6 +278,8 @@ def build_parser():
     parser.add_argument("--failure-kind", choices=["safe", "sigkill"], default="safe",
                         help="exit between replay operations, or SIGKILL anywhere")
     parser.add_argument("--max-actor-restarts", type=int, default=1)
+    parser.add_argument("--standby", type=int, default=0,
+                        help="pre-started idle Actors that take over after a failure")
     parser.add_argument("--profile-out", help="write a phase breakdown as JSON")
     parser.add_argument("--out", default="results/train.csv")
     return parser
@@ -245,7 +291,8 @@ def run_training(args):
     from torch import nn
 
     if (min(args.actors, args.steps, args.batch, args.eval_every, args.sync_every,
-            args.learner_batch) <= 0
+            args.learner_batch, args.hidden) <= 0
+            or args.env_work < 0 or args.standby < 0
             or args.capacity < 512 or args.actor_delay_ms < 0 or args.env_steps < 0
             or args.checkpoint_every < 0 or args.max_actor_restarts < 0
             or not 0 <= args.inject_failure_actor < args.actors):
@@ -260,16 +307,18 @@ def run_training(args):
         torch.set_num_threads(1)
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    model = nn.Sequential(nn.Linear(4, 64), nn.ReLU(), nn.Linear(64, 64), nn.ReLU(),
-                          nn.Linear(64, 2)).to(device)
+    size, n_actions = ENVIRONMENTS[args.env]
+    model = nn.Sequential(nn.Linear(size, args.hidden), nn.ReLU(),
+                          nn.Linear(args.hidden, args.hidden), nn.ReLU(),
+                          nn.Linear(args.hidden, n_actions)).to(device)
     target = copy.deepcopy(model).to(device)
     flat = flatten_parameters(model) if args.parameter_layout == "flat" else None
     trainable = [flat] if flat is not None else list(model.parameters())
     optimizer = torch.optim.Adam(trainable, lr=1e-3)
     ctx = mp.get_context("spawn")
-    transport = Transport(ctx, args.mode, args.capacity, WIDTH, args.batch,
+    transport = Transport(ctx, args.mode, args.capacity, row_width(size), args.batch,
                           actors=args.actors)
-    shared = ctx.RawArray(ctypes.c_float, int(PARAMS))
+    shared = ctx.RawArray(ctypes.c_float, sum(p.numel() for p in trainable))
     version = ctx.RawValue(ctypes.c_longlong, 0)
     sampled = ctx.RawValue(ctypes.c_longlong, 0)
     reserved = ctx.RawArray(ctypes.c_longlong, args.actors)
@@ -284,10 +333,12 @@ def run_training(args):
         before_recovery = time.monotonic()
         saved = load_checkpoint(args.resume)
         expected = {"mode": args.mode, "actors": args.actors, "capacity": args.capacity}
+        optional = {"parameter_layout": "per_tensor", "env": "CartPole-v1", "hidden": 64}
         if any(saved["config"].get(key) != value for key, value in expected.items()):
             raise ValueError("resume configuration does not match checkpoint")
-        if saved["config"].get("parameter_layout", "per_tensor") != args.parameter_layout:
-            raise ValueError("checkpoint uses a different --parameter-layout")
+        for key, default in optional.items():
+            if saved["config"].get(key, default) != getattr(args, key):
+                raise ValueError(f"checkpoint uses a different {key}")
         model.load_state_dict(saved["model"])
         target.load_state_dict(saved["target"])
         optimizer.load_state_dict(saved["optimizer"])
@@ -315,7 +366,7 @@ def run_training(args):
             version.value = step
 
     def evaluate():
-        env = gym.make("CartPole-v1")
+        env = gym.make(args.env)
         scores = []
         try:
             for episode in range(5):
@@ -340,7 +391,8 @@ def run_training(args):
         save_checkpoint(args.checkpoint, {
             "config": {"mode": args.mode, "actors": args.actors,
                        "capacity": args.capacity, "batch": args.batch,
-                       "parameter_layout": args.parameter_layout},
+                       "parameter_layout": args.parameter_layout, "env": args.env,
+                       "hidden": args.hidden},
             "step": step, "model_version": int(version.value),
             "model": _cpu_tree(model.state_dict()),
             "target": _cpu_tree(target.state_dict()),
@@ -358,15 +410,22 @@ def run_training(args):
                                  args.flow_max_delay_ms)
     publish(start_step)
 
-    def spawn_actor(actor_id, incarnation=0):
+    def spawn_actor(actor_id, incarnation=0, standby=None):
         process = ctx.Process(target=actor,
                               args=(transport, shared, version, parameter_lock, stop,
                                     actor_id, args.seed, args.actor_delay_ms / 1000,
                                     sampled, reserved, args.env_steps, budget_lock,
                                     flow_policy, fault_requests, fault_times,
-                                    actor_phases, incarnation))
+                                    actor_phases, incarnation, args.env, args.hidden,
+                                    args.env_work, standby))
         process.start()
         return process
+
+    def spawn_standby():
+        receiver, sender = ctx.Pipe(duplex=False)
+        process = spawn_actor(-1, standby=receiver)
+        receiver.close()
+        return process, sender
 
     # Validate the append target before any process exists.
     append = bool(args.resume and os.path.exists(args.out) and os.path.getsize(args.out))
@@ -381,7 +440,8 @@ def run_training(args):
     collector.start()
     supervisor = Supervisor(spawn_actor, workers, transport, (parameter_lock, budget_lock),
                             reserved, budget_lock, args.env_steps, args.max_actor_restarts,
-                            fault_requests, fault_times, trace=bool(args.profile_out))
+                            fault_requests, fault_times, trace=bool(args.profile_out),
+                            spawn_standby=spawn_standby, standbys=args.standby)
     supervisor.start()
 
     def check_health():
@@ -441,16 +501,16 @@ def run_training(args):
                 t1 = time.monotonic()
                 phase["sample"] += t1 - t0
                 sampled.value += len(batch)
-                lags.append(np.maximum(0, step - batch[:, 13]))
+                lags.append(np.maximum(0, step - batch[:, 2 * size + 5]))
                 ages.append((t1 - batch[:, 0]) * 1000)
                 fresh.append(fresh_fraction)
-                states = torch.as_tensor(batch[:, 2:6], dtype=torch.float32, device=device)
-                actions = torch.as_tensor(batch[:, 6], dtype=torch.long,
+                states = torch.as_tensor(batch[:, 2:2 + size], dtype=torch.float32, device=device)
+                actions = torch.as_tensor(batch[:, 2 + size], dtype=torch.long,
                                           device=device).unsqueeze(1)
-                rewards = torch.as_tensor(batch[:, 7], dtype=torch.float32, device=device)
-                next_states = torch.as_tensor(batch[:, 8:12], dtype=torch.float32,
+                rewards = torch.as_tensor(batch[:, 3 + size], dtype=torch.float32, device=device)
+                next_states = torch.as_tensor(batch[:, 4 + size:4 + 2 * size], dtype=torch.float32,
                                               device=device)
-                done = torch.as_tensor(batch[:, 12], dtype=torch.float32, device=device)
+                done = torch.as_tensor(batch[:, 4 + 2 * size], dtype=torch.float32, device=device)
                 t2 = time.monotonic()
                 q_values = model(states).gather(1, actions).squeeze(1)
                 with torch.no_grad():
@@ -531,7 +591,7 @@ def run_training(args):
         # Stop supervising first, or shutdown would look like a crash.
         stop.set()
         supervisor.close()
-        for worker in workers.values():
+        for worker in [*workers.values(), *(p for p, _ in supervisor.standby)]:
             if worker is None:
                 continue
             worker.join(timeout=5)
@@ -569,7 +629,7 @@ def _write_profile(args, start, learner_wall, phase, actor_phases, supervisor, t
                    "learner_phases_s": phase, "learner_cpu_s": time.process_time(),
                    "learner_max_rss_mb": _max_rss_mb(), "actors": actors,
                    "replay_profile": transport.ring.profile(),
-                   "replay_bytes": transport.ring.capacity * WIDTH * 8,
+                   "replay_bytes": transport.ring.capacity * transport.ring.width * 8,
                    "faults": faults, "trace": trace}, handle)
 
 

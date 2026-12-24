@@ -1,18 +1,19 @@
-# RolloutFlow Technical Report (v0.6)
+# RolloutFlow Technical Report
 
 ## Question
 
-In v0.5, sharding cut lock waiting by 90% and a C++ sampler was up to 8× faster than its Python counterpart (2.2× at the training batch size of 64), yet asynchronous training took the same time. Where does the time go, and which optimization changes the end-to-end result?
+Replay sharding removes most lock waiting, and a C++ sampler is several times faster than a NumPy one. In the first training benchmark built for this project, neither made training faster. When does optimizing replay pay off, and when is something else the bottleneck?
 
 ## Answer in brief
 
-1. **The v0.5 configuration is Actor-bound.** Re-run on this host, Actors sleep for a nominal 0.2 ms per step, so the learner finishes early and waits. A faster learner only waits longer: idle time grows from 165 to 353 ms while pipeline time changes by +0.9% [+0.6, +1.3].
-2. **When the learner is critical, the same changes are visible.** Without the sleep, pipeline time changes by -21.2% [-25.3, -16.1]; over 10,000 updates by -22.2% [-23.7, -20.8].
-3. **The largest removable learner cost was optimizer dispatch, not replay.** Storing parameters in one flat tensor changes 10,000-update pipeline time by -15.4% [-16.7, -14.0] with C++ shards.
-4. **The C++ sampler pays off at large batches.** At a learner batch of 1,024 it makes the whole pipeline 1.42× [1.38, 1.46] faster than Python shards; at 64 the benefit is hidden by the Actor-bound setting.
-5. **Sharding is not needed at this scale.** No training suite here shows C++ shards faster than the single global lock beyond noise. Sharding wins only in the saturated write benchmark.
-6. **Per-transition queueing starves the learner through the shared GIL.** Moving the collector thread to its own process raises updates/s by 33.56× [31.32, 35.95].
-7. **Actors can be SIGKILLed at any instruction.** In 800 random kills, 308 abandoned a held lock; all were recovered with no torn row. Production resumes 77 ms after the kill.
+1. **Which component matters is predictable.** The slower of two rates sets the pipeline time: Actors producing data, or the learner consuming it. That one-line model predicts 12 held-out workloads with a median error of 1% and a maximum of 12%.
+2. **The first benchmark was Actor-bound.** Its Actors sleep for a nominal 0.2 ms per step, so the learner finishes early and waits. A faster learner only waits longer: idle time grows from 165 to 353 ms while pipeline time changes by +0.9% [+0.6, +1.3].
+3. **When the learner is critical, the same changes are visible.** Without the sleep, pipeline time changes by -21.2% [-25.3, -16.1]; over 10,000 updates by -22.2% [-23.7, -20.8].
+4. **For a small network, the largest removable learner cost is optimizer dispatch, not replay.** Storing parameters in one flat tensor changes 10,000-update pipeline time by -15.4% [-16.7, -14.0] with C++ shards. At 1.06M parameters it no longer helps and costs 2% on average.
+5. **The C++ sampler pays off at large batches.** At a learner batch of 1,024 it makes the whole pipeline 1.42× [1.38, 1.46] faster than Python shards; at 64 the benefit is hidden by the Actor-bound setting.
+6. **Sharding is not needed at this scale.** No training suite here shows C++ shards faster than the single global lock beyond noise. Sharding wins only in the saturated write benchmark.
+7. **Per-transition queueing starves the learner through the shared GIL.** Moving the collector thread to its own process raises updates/s by 33.56× [31.32, 35.95].
+8. **Actors can be SIGKILLed at any instruction.** In 800 random kills, 308 abandoned a held lock; all were recovered with no torn row. Production resumes 77 ms after the kill, or 8.9 ms with a warm standby.
 
 Brackets are 95% percentile-bootstrap intervals over seeds. Ratios resample runs paired by seed block.
 
@@ -22,13 +23,11 @@ Brackets are 95% percentile-bootstrap intervals over seeds. Ratios resample runs
 
 `time.sleep(0.0002)` took 0.30 or 0.35 ms depending on the host's timer state, which changed between suites. It was constant within `strict`. Compare configurations inside a suite, not absolute times across suites.
 
-v0.5 numbers were measured natively on macOS and are archived in [docs/archive](docs/archive). They are not combined with the results here.
-
-## 1. Critical path
+## 1. A benchmark that hid every improvement
 
 10,000 environment steps, 1,000 updates, 4 Actors, 10 seeds.
 
-![Learner time breakdown](results/v06/critical_path.png)
+![Learner time breakdown](results/critical_path.png)
 
 | Actor sleep | Replay | Adam layout | Pipeline ms | Sampling ms | Clip + Adam ms | Learner idle ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -52,11 +51,63 @@ Learner phases are consecutive in one process, so they add up to its wall time. 
 | 0.2 ms | 353.4 | 15.4 | 7.7 | 5.4 | 4.7 | 2.0 |
 | 0.0 ms | 0.5 | 8.8 | 2.3 | 5.8 | 3.2 | 1.1 |
 
-In the v0.5 setting an Actor spends 0.5% of a step writing to replay, including lock waiting. No change to the replay lock can speed up that workload.
+With the sleep, an Actor spends 0.5% of a step writing to replay, including lock waiting. No change to the replay lock can speed up that workload.
 
 CPU and memory: the learner process peaks at 658 MB resident memory (almost all of it PyTorch) and each Actor at 35 MB; the 10,000-row buffer is 1.2 MB.
 
-## 2. Optimizing the bottleneck
+The sleep was a design choice of the benchmark, not a property of reinforcement learning. The next section replaces it with real CPU work and varies it.
+
+## 2. Bottleneck map
+
+Three Actors and one learner share four vCPUs. Each environment step performs a fixed amount of extra CPU work, and the learner varies in network and batch size. All cells use 5,000 environment steps and 500 updates; 5 seeds. The baseline is Python shards with per-tensor Adam. The two right-hand panels apply one optimization at a time and measure the change in pipeline time.
+
+![Bottleneck map](results/bottleneck_map.png)
+
+| Learner | Env step µs | Baseline s | Predicted s | Learner idle % | C++ sampling | Flat parameters |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4.6k params, batch 64 | 8 | 0.32 | — | 0 | 1.07× [1.04, 1.10] | 1.19× [1.15, 1.23] |
+| 4.6k params, batch 64 | 95 | 0.34 | — | 0 | 1.09× [1.07, 1.10] | 1.16× [1.12, 1.19] |
+| 4.6k params, batch 64 | 302 | 0.46 | — | 24 | 1.00× [0.98, 1.01] | 0.99× [0.97, 1.01] |
+| 4.6k params, batch 64 | 916 | 1.39 | — | 73 | 1.03× [1.01, 1.06] | 1.03× [1.01, 1.05] |
+| 4.6k params, batch 64 | 3010 | 4.53 | — | 91 | 1.00× [0.97, 1.02] | 1.01× [1.00, 1.02] |
+| 4.6k params, batch 1,024 | 9 | 0.87 | — | 0 | 1.47× [1.44, 1.49] | 1.08× [1.08, 1.09] |
+| 4.6k params, batch 1,024 | 97 | 0.88 | 0.87 | 0 | 1.35× [1.25, 1.42] | 1.05× [1.04, 1.07] |
+| 4.6k params, batch 1,024 | 306 | 0.93 | 0.87 | 0 | 1.41× [1.37, 1.44] | 1.07× [1.05, 1.09] |
+| 4.6k params, batch 1,024 | 913 | 1.39 | 1.37 | 29 | 0.99× [0.94, 1.03] | 1.01× [1.00, 1.02] |
+| 4.6k params, batch 1,024 | 3007 | 4.52 | 4.50 | 78 | 1.01× [1.00, 1.03] | 1.00× [1.00, 1.01] |
+| 67.6k params, batch 64 | 8 | 0.57 | — | 0 | 1.06× [1.02, 1.09] | 1.09× [1.08, 1.10] |
+| 67.6k params, batch 64 | 97 | 0.60 | 0.57 | 0 | 1.06× [1.03, 1.09] | 1.09× [1.07, 1.12] |
+| 67.6k params, batch 64 | 302 | 0.63 | 0.57 | 0 | 1.02× [1.01, 1.03] | 1.06× [1.05, 1.07] |
+| 67.6k params, batch 64 | 896 | 1.36 | 1.37 | 52 | 0.98× [0.96, 1.00] | 0.99× [0.98, 1.01] |
+| 67.6k params, batch 64 | 2989 | 4.50 | 4.50 | 85 | 0.98× [0.96, 1.01] | 1.00× [0.97, 1.02] |
+| 1.06M params, batch 64 | 9 | 4.47 | — | 0 | 1.00× [0.99, 1.01] | 0.98× [0.97, 0.98] |
+| 1.06M params, batch 64 | 99 | 4.49 | 4.47 | 0 | 0.99× [0.95, 1.01] | 0.97× [0.96, 0.98] |
+| 1.06M params, batch 64 | 308 | 4.55 | 4.47 | 0 | 1.01× [1.01, 1.01] | 0.98× [0.96, 0.99] |
+| 1.06M params, batch 64 | 922 | 4.68 | 4.47 | 0 | 0.99× [0.97, 1.00] | 0.99× [0.98, 1.00] |
+| 1.06M params, batch 64 | 3042 | 5.10 | 4.50 | 0 | 1.00× [0.99, 1.01] | 0.97× [0.96, 0.98] |
+
+When Actors are critical, both optimizations change pipeline time by at most 3%, however large their local gain. C++ sampling matters when the batch is large and the simulator is cheap. The flat layout matters when the network is small; at 1.06M parameters its arithmetic dominates dispatch and the change is slightly harmful.
+
+**Prediction.** For E environment steps, U updates and N Actors, each on its own core:
+
+    pipeline time ≈ max(E × environment step time / N, U × learner update time)
+
+The learner time comes from the first column of each row and the step time from the first learner, so the listed predictions use no measurement of the cell itself. They hold while every process has a core; the largest error occurs where both terms are nearly equal.
+
+### A real environment
+
+`Acrobot-v1` integrates an ODE at every step. No sleep or extra work is added: 3 Actors, 10,000 steps, 1,000 updates, 10 seeds.
+
+| Replay | Adam layout | Pipeline ms | Speedup |
+| --- | ---: | ---: | ---: |
+| Python shards | per-tensor | 651 [644, 657] | 1.00× [1.00, 1.00] |
+| C++ shards | per-tensor | 618 [597, 649] | 1.05× [1.01, 1.09] |
+| Python shards | flat | 556 [549, 562] | 1.17× [1.15, 1.19] |
+| C++ shards | flat | 502 [492, 513] | 1.30× [1.27, 1.32] |
+
+The step costs about 40 µs, so the learner is critical and both optimizations are visible. This run measures time only: 1,000 updates are too few to learn Acrobot.
+
+## 3. Optimizing the learner
 
 Forward and backward passes dominate, but clipping and Adam were the next largest cost. The network has 4,610 parameters in six tensors, so that time is mostly per-tensor dispatch. `flat.py` aliases all parameters and gradients to one contiguous tensor. The Adam arithmetic is unchanged: a test checks 200 updates for bitwise equality. When clipping is active, the total norm can differ by floating-point rounding.
 
@@ -73,9 +124,9 @@ Forward and backward passes dominate, but clipping and Adam were the next larges
 
 Learning quality shows no detectable difference between implementations. The target is checked only every 500 updates with five episodes, so time-to-target is coarse. Rewards peak early and then fall, a known DQN instability that this project does not address.
 
-## 3. When does the C++ sampler matter?
+## 4. Sampler microbenchmark versus training
 
-![Pipeline time by learner batch](results/v06/learner_batch.png)
+![Pipeline time by learner batch](results/learner_batch.png)
 
 | Learner batch | Global lock s | Python shards s | C++ shards s | C++ speedup, end to end |
 | --- | ---: | ---: | ---: | ---: |
@@ -94,11 +145,11 @@ Isolated sampler, no writers, 4 shards, 15-double rows:
 
 The gap between these two tables is the difference between a microbenchmark and a system result.
 
-## 4. Why more Actors do not mean faster training
+## 5. Why more Actors do not mean faster training
 
 Actors run without sleep; the learner performs 4,000 updates; 5 seeds.
 
-![Actor scaling](results/v06/scaling.png)
+![Actor scaling](results/scaling.png)
 
 | Transport | Actors | Env steps/s | Updates/s | Final reward |
 | --- | ---: | ---: | ---: | ---: |
@@ -144,11 +195,11 @@ Pickling itself is cheap. Cost per row of one pickle round trip versus one inser
 
 This excludes pipe transfer and wake-ups. It shows that batching matters more than avoiding pickle.
 
-## 5. Lock contention, re-measured
+## 6. Lock contention
 
 Writers insert 20,000 records of 4 KiB each with no other work; 10 repetitions.
 
-![Contention](results/v06/contention.png)
+![Contention](results/contention.png)
 
 | Writers | Global records/s | Sharded records/s | Sharded / global | Global wait/wall | Sharded wait/wall |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -157,9 +208,9 @@ Writers insert 20,000 records of 4 KiB each with no other work; 10 repetitions.
 | 4 | 671,946 [640,035, 704,437] | 732,981 [700,943, 756,838] | 1.09× [1.03, 1.16] | 1.56 | 0.16 |
 | 8 | 722,651 [705,345, 735,263] | 845,808 [811,891, 871,192] | 1.17× [1.12, 1.22] | 4.95 | 0.72 |
 
-v0.5 started its clock while worker processes were still starting. Including all of the start-up time in this data would shrink the 8-writer advantage from 1.17× [1.12, 1.22] to 1.09× [1.04, 1.15]. Even measured correctly, removing most lock waiting buys little: on 4 vCPUs, runnable writers then wait for a core instead of a lock.
+The clock starts once every writer is ready. Including process start-up, an easy mistake in this kind of benchmark, would shrink the 8-writer advantage from 1.17× [1.12, 1.22] to 1.09× [1.04, 1.15]. Removing most lock waiting buys little: on 4 vCPUs, runnable writers then wait for a core instead of a lock.
 
-## 6. Data volume, buffer size and freshness
+## 7. Data volume, buffer size and freshness
 
 C++ shards, 10,000 updates, 10 seeds.
 
@@ -173,7 +224,7 @@ C++ shards, 10,000 updates, 10 seeds.
 | Replay capacity 10,000 | 5.31 [5.24, 5.38] | 10/10 | 187 [165, 210] | 171 [141, 210] |
 | Replay capacity 60,000 | 5.31 [5.23, 5.38] | 10/10 | 173 [164, 181] | 134 [119, 153] |
 
-Freshness is measured with continuous production, because no fresh data exists after a finite budget is used up (a confounder in v0.5). Lag is averaged over all sampled batches:
+Freshness is measured with continuous production, because no fresh data exists after a finite budget is used up. Lag is averaged over all sampled batches:
 
 | Sampling | Mean policy lag (updates) | Rows within limit | Sampling time s | Mean reward over training |
 | --- | ---: | ---: | ---: | ---: |
@@ -184,11 +235,9 @@ Freshness is measured with continuous production, because no fresh data exists a
 
 A smaller buffer lowers policy lag as much as the strict filter at about half the sampling cost. Fresher data did not improve reward in this task.
 
-## 7. Failure and recovery
+## 8. Failure and recovery
 
 One of four Actors fails at learner step 1,000; 10 seeds. *Safe* means the Actor exits between replay operations; *SIGKILL* arrives at an arbitrary instruction.
-
-![Throughput recovery](results/v06/recovery.png)
 
 | Replay | Failure | Detection ms | Repair ms | `start()` call ms | Failure to first new row ms | Lost steps |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -197,9 +246,22 @@ One of four Actors fails at learner step 1,000; 10 seeds. *Safe* means the Actor
 | C++ shards | safe | 1.6 [0.9, 2.4] | 0.3 [0.1, 0.5] | 1.8 [1.3, 2.4] | 85 [79, 92] | 0.0 [0.0, 0.0] |
 | C++ shards | sigkill | 1.1 [0.9, 1.3] | 0.1 [0.1, 0.2] | 1.7 [1.2, 2.3] | 77 [72, 83] | 6.5 [4.1, 9.0] |
 
-v0.5 reported the `start()` call as recovery latency. The interval that matters, from the failure to the first row committed by the replacement, is 46 times longer because a new interpreter must start. Commit rate falls to 76% of normal in the first 50 ms and is back to 100% after 100 ms.
+The `start()` call is not the recovery time. The interval that matters, from the failure to the first row committed by the replacement, is 46 times longer because a new interpreter must start. Commit rate falls to 76% of normal in the first 50 ms and is back to 100% after 100 ms.
 
-Lost steps were executed but still in the Actor's local batch. They are refunded to the budget, so all 40 runs still committed exactly 30,000 rows. A restarted Actor uses a new random stream. In v0.5 it reused the old one and repeated 38–84 transitions per failure in three check runs; a regression test now requires zero duplicates.
+Lost steps were executed but still in the Actor's local batch. They are refunded to the budget, so all 40 runs still committed exactly 30,000 rows. A restarted Actor uses a new random stream; reusing the old one would replay transitions that are already stored. A test requires zero duplicates.
+
+### Warm standby
+
+Almost all of the recovery time is interpreter start-up and imports. With `--standby 1`, an idle process that has finished importing waits on a pipe and takes over the failed Actor. The supervisor then starts a new standby. C++ shards, SIGKILL, 10 seeds:
+
+![Throughput recovery](results/recovery.png)
+
+| Replacement | Failure to first new row ms | Hand-over call ms | Pipeline s |
+| --- | ---: | ---: | ---: |
+| Cold start | 77.2 [74.1, 80.0] | 0.98 [0.90, 1.06] | 2.91 [2.90, 2.91] |
+| Warm standby | 8.9 [8.3, 9.7] | 0.15 [0.12, 0.18] | 2.90 [2.88, 2.92] |
+
+The standby costs one idle process of about 35 MB. Total pipeline time is unchanged in this benchmark: a single short outage of one Actor in four is small either way. If the standby has died, recovery falls back to a cold start.
 
 ### Killing processes that hold a lock
 
@@ -222,7 +284,8 @@ Each run writes 11 checkpoints. Cost grows with replay size because the whole bu
 
 ## Limitations
 
-- One host, one tiny network, one easy environment. Bottleneck proportions will differ for expensive simulators or large models.
+- One host, small fully connected networks and two simple environments. Added environment cost is a CPU loop, not a real simulator, and there is no batched inference or accelerator.
+- The suites `bottleneck_map`, `acrobot` and `standby` were run a day after the others, on the same host.
 - Four vCPUs in a virtual machine: runs with 8 Actors are oversubscribed.
 - Evaluation rewards are noisy, and many comparisons were made without correction for multiple testing. Intervals from 5 seeds are rough.
 - Actors keep producing while the learner evaluates, but pipeline time excludes evaluation. This affects the runs that evaluate every 500 updates.
@@ -232,7 +295,7 @@ Each run writes 11 checkpoints. Cost grows with replay size because the whole bu
 ## Reproduce
 
 ```bash
-bash run_experiments.sh   # about 75 minutes; interrupted runs resume
+bash run_experiments.sh   # about 110 minutes; interrupted runs resume
 ```
 
-Raw data, seeds, configurations and environment details are in `results/v06/`.
+Raw data, seeds, configurations and environment details are in `results/`.

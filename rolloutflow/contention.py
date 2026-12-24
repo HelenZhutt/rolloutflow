@@ -44,8 +44,8 @@ def run(architecture, actors, records, width, capacity, batch, samples, seed):
     launched = time.monotonic()
     for worker in workers:
         worker.start()
-    # Interpreter start-up is not replay work. Up to v0.5 it was inside the timed
-    # region, which diluted every architecture's throughput by the same constant.
+    # Interpreter start-up is not replay work. Timing it would add the same
+    # constant to every architecture and hide their difference.
     for _ in workers:
         if not ready.acquire(timeout=60):
             raise TimeoutError("writer did not start")

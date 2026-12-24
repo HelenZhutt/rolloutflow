@@ -1,2 +1,0 @@
-run,fixed_env_budget,injected_failure_step,mode,device,flow_control,actors,seed,step,elapsed_s,inserted,generated,sampled,replay_ratio,eval_reward,mean_policy_lag,policy_lag_p95,mean_sample_age_ms,fresh_fraction,sample_time_ms,loss,actor_restarts,actor_recovery_ms,checkpoint_recovery_ms
-native_sharded_none_seed0,2000,0,native_sharded,cpu,none,2,0,200,0.4724131668917835,2000,2000,12800,6.4,9.0,184.375,200.0,192.69710551088792,1.0,14.17382969520986,0.03290402889251709,0,0.0,0.0

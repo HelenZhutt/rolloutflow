@@ -14,7 +14,7 @@ using Array = py::array_t<double, py::array::c_style>;
 using Indices = py::array_t<long long, py::array::c_style>;
 using Uniforms = py::array_t<double, py::array::c_style>;
 
-// 同样的环形布局，批量拷贝最多只需要两次 memcpy。
+// Rows are contiguous in the ring, so a batch needs at most two memcpy calls.
 void write_rows(Array dst, Array src, size_t start) {
     if (dst.ndim() != 2 || src.ndim() != 2 || dst.shape(1) != src.shape(1) ||
         dst.shape(0) <= 0 || start >= static_cast<size_t>(dst.shape(0)) ||
@@ -27,12 +27,12 @@ void write_rows(Array dst, Array src, size_t start) {
     const size_t first = std::min(count, capacity - start);
     auto* out = reinterpret_cast<char*>(dst.mutable_data());
     const auto* in = reinterpret_cast<const char*>(src.data());
-    py::gil_scoped_release release; // 外层进程锁仍然持有，避免并发覆盖。
+    py::gil_scoped_release release; // The caller still holds the process-shared lock.
     std::memcpy(out + start * stride, in, first * stride);
     std::memcpy(out, in + first * stride, (count - first) * stride);
 }
 
-// 随机采样：复制需要的行，返回独立快照，避免解锁后数据被覆盖。
+// Copies the requested rows, so the result stays valid after the lock is released.
 py::array_t<double> sample_rows(Array src, Indices indices) {
     if (src.ndim() != 2 || indices.ndim() != 1) {
         throw std::invalid_argument("invalid sample shape");
@@ -236,7 +236,7 @@ void gather_rows_into(Array src, Indices rows, Array dst, Indices positions) {
 
 PYBIND11_MODULE(_native, m) {
     m.doc() = "C++17 replay-buffer data-plane kernels";
-    m.attr("__version__") = "0.6.0";
+    m.attr("__version__") = "0.7.0";
     m.def("write_rows", &write_rows, py::arg("destination"), py::arg("source"),
           py::arg("start"));
     m.def("sample_rows", &sample_rows, py::arg("source"), py::arg("indices"));

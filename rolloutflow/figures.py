@@ -1,4 +1,4 @@
-"""Figures for the v0.6 report, drawn only from the raw CSV files."""
+"""Figures for the technical report, drawn only from the raw CSV files."""
 import argparse
 from collections import defaultdict
 from pathlib import Path
@@ -8,10 +8,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
-from .stats import group, load, mean_ci  # noqa: E402
+from matplotlib.colors import LinearSegmentedColormap  # noqa: E402
+
+from .stats import group, load, mean_ci, paired_ratio  # noqa: E402
 
 BLUE, ORANGE, AQUA, VIOLET = "#257de0", "#f47230", "#00b894", "#6a4ce2"
 INK, MUTED, GRID, IDLE = "#1f1f1f", "#6b6b6b", "#e6e6e6", "#d4d4d4"
+SEQUENTIAL = LinearSegmentedColormap.from_list("blue", ["#f4f8fd", "#84b9f3", "#1757ac"])
+DIVERGING = LinearSegmentedColormap.from_list("ratio", [ORANGE, "#f2f2f2", BLUE])
 MODES = {"shared": ("Global lock", BLUE, "o"),
          "sharded": ("Python shards", ORANGE, "s"),
          "native_sharded": ("C++ shards", AQUA, "D"),
@@ -54,8 +58,8 @@ def critical_path(results, out):
              ("Idle, waiting for Actors", ("drain",), IDLE)]
     fig, axes = plt.subplots(2, 1, figsize=(9, 4.6), sharex=True)
     for axis, delay, title in zip(axes, ("0.2", "0.0"), (
-            "v0.5 setting: Actors sleep 0.2 ms per step",
-            "Same budget, no Actor sleep")):
+            "Benchmark A: Actors sleep 0.2 ms per step",
+            "Benchmark B: same budget, no sleep")):
         for y, (mode, layout, _) in enumerate(configs):
             chosen = [r for r in rows if (r["actor_delay_ms"], r["mode"],
                                           r["parameter_layout"]) == (delay, mode, layout)]
@@ -119,42 +123,97 @@ def scaling(results, out):
     _save(fig, out, "scaling.png")
 
 
-def recovery_curves(results, edges):
-    """(mode, kind) -> runs x bins, commit rate relative to the pre-fault mean."""
+def recovery_curves(results, suite, keys, edges):
+    """configuration -> runs x bins, commit rate relative to the pre-fault mean."""
     traces = defaultdict(list)
-    for row in load(results / "faults_trace.csv"):
+    for row in load(results / f"{suite}_trace.csv"):
         traces[row["case"]].append((float(row["t_s"]), int(row["committed"])))
     curves = defaultdict(list)
-    for run in load(results / "faults.csv"):
+    for run in load(results / f"{suite}.csv"):
         trace = np.array(traces[run["case"]])
         rate = np.diff(np.interp(edges, trace[:, 0], trace[:, 1])) / np.diff(edges)
         before = rate[edges[1:] <= 1e-9].mean()
-        curves[(run["mode"], run["failure_kind"])].append(rate / before)
+        curves[tuple(run[k] for k in keys)].append(rate / before)
     return {key: np.array(value) for key, value in curves.items()}
 
 
 def recovery(results, out):
-    edges = np.round(np.arange(-0.3, 0.501, 0.05), 3)
-    curves = recovery_curves(results, edges)
+    edges = np.round(np.arange(-0.2, 0.301, 0.02), 3)
+    curves = recovery_curves(results, "standby", ["standby"], edges)
     fig, axis = plt.subplots(figsize=(7.5, 3.9))
-    for mode in ("shared", "native_sharded"):
-        label, color, marker = MODES[mode]
-        stats = np.array([mean_ci(column) for column in curves[(mode, "sigkill")].T])
+    for key, label, color, marker in (("0", "Cold start", BLUE, "o"),
+                                      ("1", "Warm standby", AQUA, "D")):
+        stats = np.array([mean_ci(column) for column in curves[(key,)].T]) * 100
         centers = 1000 * (edges[:-1] + edges[1:]) / 2
-        axis.fill_between(centers, stats[:, 1] * 100, stats[:, 2] * 100, color=color,
-                          alpha=0.15, linewidth=0)
-        axis.plot(centers, stats[:, 0] * 100, color=color, linewidth=2, marker=marker,
+        axis.fill_between(centers, stats[:, 1], stats[:, 2], color=color, alpha=0.15,
+                          linewidth=0)
+        axis.plot(centers, stats[:, 0], color=color, linewidth=2, marker=marker,
                   markersize=6, markeredgecolor="white", label=label)
     axis.axvline(0, color=INK, linewidth=1)
-    axis.text(6, 116, "SIGKILL", color=INK, fontsize=9)
-    axis.set_ylim(0, 125)
-    axis.set_xlabel("Time since SIGKILL of 1 of 4 Actors (ms), 50 ms bins", color=MUTED)
+    axis.text(4, 118, "SIGKILL", color=INK, fontsize=9)
+    axis.set_ylim(0, 130)
+    axis.set_xlabel("Time since SIGKILL of 1 of 4 Actors (ms), 20 ms bins", color=MUTED)
     axis.set_ylabel("Commit rate, % of pre-fault", color=MUTED)
-    axis.set_title("Throughput recovers in about 100 ms\nmean and 95% CI, 10 seeds",
+    axis.set_title("A warm standby shortens the throughput dip\nmean and 95% CI, 10 seeds",
                    loc="left", color=INK, fontsize=11)
     axis.legend(frameon=False, loc="lower right")
     _style(axis)
     _save(fig, out, "recovery.png")
+
+
+MAP_LEARNERS = (("64", "64", "4.6k params\nbatch 64"),
+                ("64", "1024", "4.6k params\nbatch 1,024"),
+                ("256", "64", "67.6k params\nbatch 64"),
+                ("1024", "64", "1.06M params\nbatch 64"))
+MAP_WORK = ("0", "1500", "5000", "15000", "50000")
+
+
+def bottleneck_map(results, out):
+    rows = load(results / "bottleneck_map.csv")
+    keys = ["hidden", "learner_batch", "env_work", "mode", "parameter_layout"]
+    pipeline = group(rows, keys, "pipeline_s")
+    idle = group(rows, keys, "learner_drain_s")
+    base = ("sharded", "per_tensor")
+
+    def cells(value):
+        return np.array([[value((h, b, w)) for w in MAP_WORK] for h, b, _ in MAP_LEARNERS])
+
+    def speedup(system):
+        return cells(lambda c: paired_ratio(pipeline[(*c, *base)],
+                                            pipeline[(*c, *system)])[0])
+
+    panels = (("Learner idle, % of pipeline time",
+               cells(lambda c: 100 * np.mean(list(idle[(*c, *base)].values()))
+                     / np.mean(list(pipeline[(*c, *base)].values()))),
+               "{:.0f}", SEQUENTIAL, (0, 100)),
+              ("Speedup from C++ sampling", speedup(("native_sharded", "per_tensor")),
+               "{:.2f}", DIVERGING, (0.5, 1.5)),
+              ("Speedup from flat parameters", speedup(("sharded", "flat")),
+               "{:.2f}", DIVERGING, (0.5, 1.5)))
+    fig, axes = plt.subplots(1, 3, figsize=(13, 3.9), sharey=True)
+    for axis, (title, values, form, colors, limits) in zip(axes, panels):
+        axis.imshow(values, cmap=colors, vmin=limits[0], vmax=limits[1], aspect="auto")
+        for y, x in np.ndindex(values.shape):
+            dark = colors is SEQUENTIAL and values[y, x] > 55
+            axis.text(x, y, form.format(values[y, x]), ha="center", va="center",
+                      color="white" if dark else INK, fontsize=10)
+        axis.set_xticks(range(5), [_duration(np.median([
+            float(r["actor_env_us"]) for r in rows if r["env_work"] == w]))
+            for w in MAP_WORK])
+        axis.set_yticks(range(4), [label for _, _, label in MAP_LEARNERS])
+        axis.set_xticks(np.arange(-0.5, 5), minor=True)
+        axis.set_yticks(np.arange(-0.5, 4), minor=True)
+        axis.grid(which="minor", color="white", linewidth=2)
+        axis.tick_params(which="both", length=0, colors=MUTED)
+        axis.spines[:].set_visible(False)
+        axis.set_title(title, loc="left", color=INK, fontsize=11)
+        axis.set_xlabel("CPU time per environment step", color=MUTED)
+    fig.tight_layout()
+    _save(fig, out, "bottleneck_map.png")
+
+
+def _duration(us):
+    return f"{us:.0f} µs" if us < 950 else f"{us / 1000:.0f} ms"
 
 
 def contention(results, out):
@@ -186,10 +245,10 @@ def contention(results, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--results", default="results/v06")
+    parser.add_argument("--results", default="results")
     args = parser.parse_args()
     results = Path(args.results)
-    for draw in (critical_path, learner_batch, scaling, recovery, contention):
+    for draw in (critical_path, bottleneck_map, learner_batch, scaling, recovery, contention):
         draw(results, results)
 
 

@@ -1,4 +1,4 @@
-"""Resumable, randomized experiment suites for the v0.6 report.
+"""Resumable, randomized experiment suites for the technical report.
 
 Every case runs in its own process. Cases are blocked by seed and shuffled
 inside each block, so slow drift of the host (thermal state, background load)
@@ -26,13 +26,22 @@ LONG = {"actors": 4, "steps": 10000, "env_steps": 60000, "capacity": 60000,
 OPEN = {"steps": 4000, "env_steps": 0, "capacity": 50000, "eval_every": 4000,
         "actor_delay_ms": 0.0}
 LAYOUTS = ("per_tensor", "flat")
+# The bottleneck map crosses simulator cost with learner cost. Each cell runs
+# the unoptimized system and then applies one optimization at a time. Three
+# Actors plus the learner match the four cores of the test host.
+MAP = {"actors": 3, "steps": 500, "env_steps": 5000, "capacity": 5000,
+       "eval_every": 500, "actor_delay_ms": 0.0}
+MAP_WORK = (0, 1500, 5000, 15000, 50000)
+MAP_LEARNERS = ((64, 64), (64, 1024), (256, 64), (1024, 64))  # (hidden, batch)
+MAP_SYSTEMS = (("sharded", "per_tensor"), ("native_sharded", "per_tensor"),
+               ("sharded", "flat"))
 
 
 def suites():
     """name -> (number of seeds, list of configurations)."""
     return {
-        # The v0.5 budget with and without the 0.2 ms simulated environment
-        # delay, which decides whether Actors or the learner are critical.
+        # One budget with and without a 0.2 ms sleep per environment step,
+        # which decides whether Actors or the learner are critical.
         "strict": (10, [dict(STRICT, mode=m, parameter_layout=p, actor_delay_ms=d)
                         for d in (0.2, 0.0)
                         for m in ("shared", "sharded", "native_sharded")
@@ -66,6 +75,18 @@ def suites():
                              inject_failure_step=1000)
                         for m in ("shared", "native_sharded")
                         for k in ("safe", "sigkill")]),
+        "bottleneck_map": (5, [dict(MAP, mode=m, parameter_layout=p, env_work=w,
+                                    hidden=h, learner_batch=b)
+                               for w in MAP_WORK for h, b in MAP_LEARNERS
+                               for m, p in MAP_SYSTEMS]),
+        # A real environment whose step integrates an ODE, without added work.
+        "acrobot": (10, [dict(STRICT, env="Acrobot-v1", actors=3, actor_delay_ms=0.0, mode=m,
+                              parameter_layout=p)
+                         for m, p in MAP_SYSTEMS + (("native_sharded", "flat"),)]),
+        "standby": (10, [dict(STRICT, steps=4000, eval_every=4000, env_steps=30000,
+                              capacity=30000, mode="native_sharded",
+                              failure_kind="sigkill", inject_failure_step=1000,
+                              standby=n) for n in (0, 1)]),
         "checkpoint": (5, [dict(STRICT, mode="native_sharded", capacity=c, env_steps=c,
                                 actor_delay_ms=0.0, checkpoint_every=100)
                            for c in (10000, 50000, 200000)]),
@@ -75,10 +96,6 @@ def suites():
 def environment():
     import gymnasium
     import torch
-
-    def git(*command):
-        result = subprocess.run(["git", *command], capture_output=True, text=True)
-        return result.stdout.strip()
 
     model = ""
     if Path("/proc/cpuinfo").exists():
@@ -90,7 +107,6 @@ def environment():
             "cpu_model": model or platform.processor(), "logical_cpus": os.cpu_count(),
             "python": platform.python_version(), "numpy": np.__version__,
             "torch": torch.__version__, "gymnasium": gymnasium.__version__,
-            "base_commit": git("rev-parse", "HEAD"),
             "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS", "")}
 
 
@@ -149,7 +165,7 @@ def run_case(suite, case_id, config, seed, order, out):
             size = os.path.getsize(f"{directory}/state.ckpt")
             row.update(checkpoint_mb=size / 2 ** 20, **_learner_recovery(
                 config, seed, directory))
-    if suite == "faults":
+    if suite in ("faults", "standby"):
         faults = profile["faults"]
         if len(faults) != 1:
             raise RuntimeError(f"expected one fault, observed {len(faults)}")
@@ -163,7 +179,7 @@ def run_case(suite, case_id, config, seed, order, out):
                 trace.append({"case": base["case"], "t_s": round(t - origin, 4),
                               "committed": total})
                 last = tick
-        _append(out / "faults_trace.csv", trace)
+        _append(out / f"{suite}_trace.csv", trace)
     if len(curve) > 1:
         keep = ("step", "pipeline_s", "inserted", "eval_reward", "mean_policy_lag",
                 "policy_lag_p95", "fresh_fraction")
@@ -233,7 +249,7 @@ def main():
     parser.add_argument("--suites", nargs="+", default=list(suites()),
                         choices=list(suites()) + ["serialization"])
     parser.add_argument("--seeds", type=int, help="override the number of seeds")
-    parser.add_argument("--out-dir", default="results/v06")
+    parser.add_argument("--out-dir", default="results")
     parser.add_argument("--time-budget-s", type=float, default=0,
                         help="stop starting new cases after this long; rerun to continue")
     args = parser.parse_args()

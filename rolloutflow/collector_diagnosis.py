@@ -79,7 +79,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--steps", type=int, default=400)
-    parser.add_argument("--out", default="results/v06/collector_diagnosis.csv")
+    parser.add_argument("--out", default="results/collector_diagnosis.csv")
     args = parser.parse_args()
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
     cases = [(v, m, r) for r in range(args.repeats) for v in VARIANTS

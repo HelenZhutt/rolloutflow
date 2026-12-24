@@ -1,1 +1,0 @@
-These are archival measurements from an earlier revision with a redundant NumPy sampling copy, retained for transparency. They are not the basis for the current results report. REPORT.md refers to file paths before these files were moved into this directory. The earlier pilot also briefly overlapped a smoke training run.

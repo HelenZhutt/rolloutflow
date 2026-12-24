@@ -130,3 +130,65 @@ def test_actors_exit_when_learner_is_killed(tmp_path):
     for process in alive:
         process.kill()
     assert not alive
+
+
+def test_actor_and_learner_networks_agree():
+    import torch
+    from torch import nn
+
+    size, hidden, actions = 6, 32, 3
+    model = nn.Sequential(nn.Linear(size, hidden), nn.ReLU(), nn.Linear(hidden, hidden),
+                          nn.ReLU(), nn.Linear(hidden, actions))
+    flat = np.concatenate([p.detach().numpy().ravel() for p in model.parameters()])
+    params = train.unpack(flat, train.model_shapes(size, hidden, actions))
+    state = np.linspace(-1, 1, size, dtype=np.float32)
+    np.testing.assert_allclose(train.predict(state, params),
+                               model(torch.as_tensor(state)).detach().numpy(), atol=1e-5)
+
+
+def test_acrobot_rows_and_larger_network(tmp_path):
+    args = _args(tmp_path, env="Acrobot-v1", hidden=128, env_work=50, steps=20,
+                 eval_every=20, checkpoint=str(tmp_path / "end.ckpt"))
+    train.run_training(args)
+    shards = load_checkpoint(args.checkpoint)["replay"]["shards"]
+    rows = np.concatenate([s["data"][:min(s["count"], len(s["data"]))] for s in shards])
+    assert rows.shape[1] == 19
+    # cos/sin pairs in the state and next state lie on the unit circle.
+    for column in (2, 4, 10, 12):
+        np.testing.assert_allclose(rows[:, column] ** 2 + rows[:, column + 1] ** 2, 1,
+                                   atol=1e-5)
+    assert set(rows[:, 8]) <= {0.0, 1.0, 2.0} and set(rows[:, 16]) <= {0.0, 1.0}
+    with pytest.raises(ValueError, match="different env"):
+        train.run_training(_args(tmp_path, steps=30, resume=args.checkpoint))
+
+
+@pytest.mark.parametrize("mode", ["native_sharded", "shared"])
+def test_standby_takes_over_after_sigkill(tmp_path, mode):
+    args = _args(tmp_path, mode=mode, steps=3000, env_steps=9000, capacity=12000,
+                 eval_every=3000, inject_failure_step=1500, actor_delay_ms=0.2,
+                 failure_kind="sigkill", standby=1, checkpoint=str(tmp_path / "end.ckpt"))
+    result = train.run_training(args)
+    fault = result["faults"][0]
+    assert fault["takeover"] == "standby" and fault["first_insert_s"] is not None
+    replay = load_checkpoint(args.checkpoint)["replay"]
+    shards = replay.get("shards", [replay])
+    assert sum(shard["count"] for shard in shards) == 9000
+    rows = np.concatenate([shard["data"][:shard["count"]] for shard in shards])
+    assert len(np.unique(rows[:, 2:12], axis=0)) == 9000
+
+
+def test_dead_standby_falls_back_to_cold_start(tmp_path, monkeypatch):
+    original = train.Supervisor.start
+
+    def start(supervisor):
+        process, _ = supervisor.standby[0]
+        process.kill()
+        process.join()
+        original(supervisor)
+
+    monkeypatch.setattr(train.Supervisor, "start", start)
+    args = _args(tmp_path, steps=50, env_steps=6000, capacity=6000, eval_every=50,
+                 inject_failure_step=10, actor_delay_ms=0.2, failure_kind="sigkill",
+                 standby=1)
+    fault = train.run_training(args)["faults"][0]
+    assert fault["takeover"] == "cold" and fault["restarted"]
