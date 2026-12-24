@@ -164,8 +164,9 @@ def test_acrobot_rows_and_larger_network(tmp_path):
 
 @pytest.mark.parametrize("mode", ["native_sharded", "shared"])
 def test_standby_takes_over_after_sigkill(tmp_path, mode):
-    args = _args(tmp_path, mode=mode, steps=3000, env_steps=9000, capacity=12000,
-                 eval_every=3000, inject_failure_step=1500, actor_delay_ms=0.2,
+    # Fail early: on a slow learner the Actors could otherwise finish first.
+    args = _args(tmp_path, mode=mode, steps=50, env_steps=9000, capacity=18000,
+                 eval_every=50, inject_failure_step=10, actor_delay_ms=0.2,
                  failure_kind="sigkill", standby=1, checkpoint=str(tmp_path / "end.ckpt"))
     result = train.run_training(args)
     fault = result["faults"][0]
