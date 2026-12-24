@@ -1,71 +1,85 @@
 # RolloutFlow
 
-A systems-oriented prototype for studying experience replay and data movement in asynchronous reinforcement learning. The goal is **not** to introduce a new RL algorithm; it is to examine the trade-offs of replay transport, batching, and native data-copy kernels.
+[![test](https://github.com/HelenZhutt/rolloutflow/actions/workflows/ci.yml/badge.svg)](https://github.com/HelenZhutt/rolloutflow/actions/workflows/ci.yml)
+
+A single-host, multi-process actor–learner system for studying experience replay: shared-memory transport, lock sharding, C++ sampling, flow control and recovery from killed processes. It trains a real DQN on CartPole. The subject is systems behavior, not a new RL algorithm.
+
+## The question
+
+Version 0.5 cut lock waiting by 90% and made sampling up to 8× faster in isolation (2.2× at the batch size used for training). Training took exactly as long as before. Version 0.6 explains why, then speeds up the part that was actually slow.
+
+![Learner time breakdown](results/v06/critical_path.png)
+
+- **Actors were on the critical path.** They slept 0.2 ms per step, so every learner-side gain became idle time (grey).
+- **Once the learner is critical, optimizer dispatch is the largest removable cost.** Keeping all parameters in one flat tensor cuts 10,000-update training time by 15–20%, with unchanged Adam arithmetic.
+- **The C++ sampler matters at large batches.** It is 11.6× faster in isolation at batch 1,024, which becomes 1.42× end to end. At batch 64 the gain is hidden.
+- **Sharding is unnecessary at this scale.** A single global lock is never measurably slower than C++ shards in the training suites.
+- **One queue message per transition starves the learner through the GIL**: 48 updates/s, versus 1,600 when the same collector runs in its own process.
+
+Methods, confidence intervals and limitations are in the [technical report](TECHNICAL_REPORT.md).
+
+## Recovery from SIGKILL
+
+`multiprocessing.Lock` is not robust: if its holder is killed, every other process waits forever. RolloutFlow records lock ownership and a write-ahead marker, so a supervisor thread can release the lock, roll back a half-written batch, refund lost steps and restart the Actor.
+
+| | Result |
+|---|---|
+| Random SIGKILLs under write stress | 800 |
+| Kills that abandoned a held lock | 308, all recovered |
+| Torn rows seen by a concurrent reader | 0 of 31.5 million |
+| Kill to first new transition | 77 ms (C++ shards, mean of 10 runs) |
+
+![Throughput recovery](results/v06/recovery.png)
 
 ## Architecture
 
 ```mermaid
-flowchart TD
-  A[Actor processes: CartPole + epsilon-greedy inference] --> B[Transport: queue / batched / adaptive / direct shared memory]
-  B --> C[Process-shared fixed-size replay ring]
-  C --> D[PyTorch DQN learner]
-  D --> E[Shared model parameter snapshot]
-  E --> A
+flowchart LR
+  A[Actor processes<br/>CartPole + NumPy inference] -->|batches| R[Shared-memory replay<br/>global or sharded]
+  R -->|C++ sampling| L[DQN learner<br/>flat-parameter Adam]
+  L -->|versioned weights| A
+  S[Supervisor thread] -->|detect, repair, refund, restart| A
+  S -.->|recover locks and torn rows| R
+  L --> C[(Atomic checkpoint)]
 ```
 
-- Actors produce transitions `(s, a, r, s', terminated, policy_version, actor_id)`. Time-limit truncation is handled separately from termination.
-- Replay samples are selected with replacement; reading does not remove an experience.
-- A `multiprocessing.RawArray` supplies shared storage. One process-safe mutex protects row writes, sampling snapshots, and the committed count. This design prioritizes correctness; it is **not lock-free**.
-- The native module uses C++17 and pybind11 for ring-copy and gather kernels. It operates on the same shared array and uses the same Python-owned lock. It does not eliminate all copies or replace IPC synchronization.
-- Queue modes use a collector thread to write to exactly the same Python-backed ring. Native and shared modes write directly; all use the same uniform sampling policy.
-- The adaptive queue estimates the actor's local arrival rate and adjusts target batch size to approximately half a 5 ms age budget, clamped to the fixed maximum. The age check is best effort at arrivals; no timer or strict latency guarantee. A blocked queue can exceed the budget.
+| Replay mode | Transport | Locking | Sampling |
+|---|---|---|---|
+| `shared`, `native` | shared memory | one global lock | NumPy, C++ |
+| `sharded`, `native_sharded`, `per_actor` | shared memory | one lock per shard | NumPy, C++, NumPy |
+| `queue`, `batched`, `adaptive` | `multiprocessing.Queue` | one global lock | NumPy |
 
-## Build and run
+Sharded sampling weights each shard by its occupancy, so every stored row is equally likely. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
-Linux and macOS, Python 3.10+ with a C++17 compiler.
+## Run
+
+Linux or macOS, Python 3.10+, a C++17 compiler. No GPU is needed.
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-python build_native.py
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+python -m venv .venv && source .venv/bin/activate
+pip install -e '.[dev]'
 python -m pytest -q
-python -m rolloutflow.train --mode native --steps 3000 --out results/train_native.csv
-python -m rolloutflow.benchmark --modes queue batched shared native --actors 1 4 8 --widths 16 512 --records 5000 --repeats 3 --out results/steady.csv
-python -m rolloutflow.benchmark --modes batched adaptive --actors 1 4 --widths 16 --records 2000 --repeats 3 --workload bursty --out results/bursty.csv
-python -m rolloutflow.summarize results/steady.csv --out results/steady_summary.csv
-python -m rolloutflow.summarize results/bursty.csv --out results/bursty_summary.csv
+export OMP_NUM_THREADS=1
+
+# Train, and write a phase breakdown
+python -m rolloutflow.train --mode native_sharded --actors 4 --steps 10000 \
+  --env-steps 60000 --capacity 60000 --device cpu --profile-out profile.json
+
+# Kill an Actor at an arbitrary instruction during training
+python -m rolloutflow.train --mode native_sharded --actors 4 --env-steps 10000 \
+  --inject-failure-step 500 --failure-kind sigkill --device cpu
 ```
 
-For CPU-only PyTorch, an alternative install is `pip install torch --index-url https://download.pytorch.org/whl/cpu` before installing other dependencies. No accelerator is required.
+`bash run_experiments.sh` reproduces every result in the report. Checkpoints use pickle; load only files you trust.
 
-## Experiment design
+## Scope
 
-| Mode | Data movement | Replay copy |
-|---|---|---|
-| queue | one transition per queued message | NumPy |
-| batched | batch of up to 32 rows per message, age-triggered flush | NumPy |
-| shared | direct shared array, batched | NumPy |
-| native | direct shared array, batched | C++ |
-| adaptive | rate-dependent queued batch | NumPy |
+One host, one small network, one simple environment, measured in a 4-vCPU Linux VM on Apple silicon. The project does not claim multi-node training, lock-free replay, exactly-once delivery, production-grade fault tolerance or accelerator performance. SIGKILL recovery covers Actors in shared-memory modes; learner recovery restarts from the last checkpoint.
 
-The synthetic benchmark generates fixed-width records (128 and 4096 bytes including metadata), not real RL transitions. It excludes worker startup, measures fixed total committed records, randomizes case order and performs concurrent 64-row sampling with a 1 ms sleep between calls. The observed sample rate is **not maximum sampling throughput**. Delivery latency is generation-to-write-lock-acquisition, excluding final copy; sample latency measures the entire locked sampling call. Short cases can have too few samples for a stable P99. Ring bytes are the allocated replay payload only, not total RSS. Repeats report median, minimum and maximum, not statistical confidence intervals.
+## Background
 
-The training script runs actual CartPole DQN and evaluates a greedy policy on five held-out environment resets at regular learner steps. Asynchronous scheduling changes the number and age of collected transitions; the script logs them. Compare both environment steps and wall time, and do not claim a causal training speedup without controlling replay ratio and repeating across seeds. CPU results do not establish accelerator utilization.
+- Horgan et al., [Distributed Prioritized Experience Replay](https://arxiv.org/abs/1803.00933)
+- Cassirer et al., [Reverb: A Framework For Experience Replay](https://arxiv.org/abs/2102.04736)
+- Espeholt et al., [SEED RL](https://arxiv.org/abs/1910.06591)
 
-The measured results are reported in `RESULTS.md`. Older measurements in `results/initial/` were taken before eliminating a redundant NumPy sampling copy; they are retained for transparency, not combined with the current results.
-
-## Scope / limitations
-
-This is a single-host, multi-process prototype, not a multi-node distributed runtime. One coarse inter-process lock is deliberately conservative. Native copies may be slower than NumPy; a negative result is meaningful. No production reliability or exactly-once semantics are claimed. Checkpoint/recovery, a hard flush timer, resource profiling and multi-host transport are future work. The current adaptive policy is a simple heuristic, not a claim of research novelty.
-
-## Public background
-
-- Horgan et al., [Distributed Prioritized Experience Replay](https://arxiv.org/abs/1803.00933).
-- Cassirer et al., [Reverb: A Framework For Experience Replay](https://arxiv.org/abs/2102.04736).
-- Espeholt et al., [SEED RL](https://arxiv.org/abs/1910.06591).
-
-RolloutFlow is an independent educational implementation, not a reproduction of any proprietary system.
-
-To reproduce the entire small benchmark and training matrix sequentially, run `bash run_experiments.sh`. It rewrites the current results files, so retain the supplied CSVs separately before rerunning.
+RolloutFlow is an independent educational implementation. Reports for v0.1–v0.5 are in [docs/archive](docs/archive).

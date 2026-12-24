@@ -49,3 +49,15 @@ def test_concurrent_writes_and_reads(native):
 def test_empty():
     ring=ReplayRing(mp.get_context("spawn"),4,4)
     with pytest.raises(ValueError): ring.sample(1,np.random.default_rng())
+
+def test_snapshot_restore():
+    ctx=mp.get_context("spawn")
+    ring=ReplayRing(ctx,4,4)
+    rows=np.zeros((3,4))
+    rows[:,0]=time.monotonic()
+    rows[:,2]=[4,5,6]
+    ring.insert(rows)
+    restored=ReplayRing(ctx,4,4)
+    restored.restore(ring.snapshot())
+    assert restored.total()==3
+    assert set(restored.sample(50,np.random.default_rng(4))[:,2])=={4,5,6}

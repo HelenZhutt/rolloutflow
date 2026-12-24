@@ -1,0 +1,11 @@
+{
+  "platform": "Linux-6.8.0-149-generic-aarch64-with-glibc2.35",
+  "machine": "aarch64",
+  "cpu_model": "aarch64",
+  "logical_cpus": 4,
+  "python": "3.10.12",
+  "numpy": "2.2.6",
+  "torch": "2.14.1+cu130",
+  "gymnasium": "1.4.0",
+  "OMP_NUM_THREADS": "1"
+}

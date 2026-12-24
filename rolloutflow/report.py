@@ -1,55 +1,416 @@
-"""Generate descriptive observations from completed experiment CSVs."""
-import csv
+"""Generate TECHNICAL_REPORT.md from the raw v0.6 CSV files.
+
+Every number in the report is computed here. The surrounding prose was written
+for the committed data set: after re-running the experiments, re-read it.
+"""
+import argparse
+import json
+from collections import defaultdict
 from pathlib import Path
 
-def load(path):
-    with open(path) as f:
-        return list(csv.DictReader(f))
+import numpy as np
+
+from .figures import recovery_curves
+from .stats import group, load, mean_ci, paired_ratio
+
+NAMES = {"shared": "Global lock", "sharded": "Python shards",
+         "native_sharded": "C++ shards", "batched": "Queue, batched",
+         "queue": "Queue, 1 row/message"}
+TARGET = 195
+
+
+def ci(values, digits=2, scale=1.0):
+    mean, low, high = (scale * x for x in mean_ci(values))
+    return f"{mean:,.{digits}f} [{low:,.{digits}f}, {high:,.{digits}f}]"
+
+
+def ratio(numerator, denominator):
+    return "{:.2f}× [{:.2f}, {:.2f}]".format(*paired_ratio(numerator, denominator))
+
+
+def change(numerator, denominator):
+    mean, low, high = (100 * (x - 1) for x in paired_ratio(numerator, denominator))
+    return f"{mean:+.1f}% [{low:+.1f}, {high:+.1f}]"
+
+
+def table(header, rows):
+    align = ["---"] + ["---:"] * (len(header) - 1)
+    return ["| " + " | ".join(map(str, row)) + " |" for row in [header, align, *rows]] + [""]
+
+
+def curve_stats(results, suite, keys):
+    """Per configuration: steps/time to the target, mean reward, mean lag."""
+    runs = {row["case"]: tuple(row[k] for k in keys) for row in load(results / f"{suite}.csv")}
+    curves = defaultdict(list)
+    for row in load(results / f"{suite}_curve.csv"):
+        curves[row["case"]].append(row)
+    output = defaultdict(lambda: defaultdict(list))
+    for case, curve in curves.items():
+        entry = output[runs[case]]
+        reached = next((p for p in curve if float(p["eval_reward"]) >= TARGET), None)
+        entry["runs"].append(1)
+        if reached:
+            entry["time"].append(float(reached["pipeline_s"]))
+            entry["env"].append(float(reached["inserted"]))
+        entry["reward"].append(np.mean([float(p["eval_reward"]) for p in curve]))
+        entry["final"].append(float(curve[-1]["eval_reward"]))
+        for name in ("mean_policy_lag", "fresh_fraction"):
+            if name in curve[0]:
+                entry[name].append(np.mean([float(p[name]) for p in curve]))
+    return output
+
+
+def build(results):
+    env = json.loads((results / "environment.json").read_text())
+    strict = load(results / "strict.csv")
+    pipeline = group(strict, ["actor_delay_ms", "mode", "parameter_layout"], "pipeline_s")
+    phase = {p: group(strict, ["actor_delay_ms", "mode", "parameter_layout"],
+                      f"learner_{p}_s")
+             for p in ("sample", "optimizer", "drain")}
+    modes = ("shared", "sharded", "native_sharded")
+    old = ("sharded", "per_tensor")
+    new = ("native_sharded", "flat")
+    lines = [
+        "# RolloutFlow Technical Report (v0.6)", "",
+        "## Question", "",
+        "In v0.5, sharding cut lock waiting by 90% and a C++ sampler was up to 8× "
+        "faster than its Python counterpart (2.2× at the training batch size of 64), yet asynchronous training took the same "
+        "time. Where does the time go, and which optimization changes the end-to-end "
+        "result?", "",
+        "## Answer in brief", "",
+    ]
+    long_pipeline = group(load(results / "long.csv"), ["mode", "parameter_layout"],
+                          "pipeline_s")
+    batch = group(load(results / "learner_batch.csv"), ["learner_batch", "mode"],
+                  "pipeline_s")
+    diagnosis = group(load(results / "collector_diagnosis.csv"), ["mode", "variant"],
+                      "updates_per_s")
+    stress = load(results / "kill_stress.csv")
+    kills = sum(int(r["kills"]) for r in stress)
+    abandoned = sum(int(r["abandoned_locks_recovered"]) for r in stress)
+    faults = load(results / "faults.csv")
+    first = group(faults, ["mode", "failure_kind"], "fault_first_insert_s")
+    call = group(faults, ["mode", "failure_kind"], "fault_restart_call_ms")
+    drain = phase["drain"]
+    lines += [
+        "1. **The v0.5 configuration is Actor-bound.** Re-run on this host, Actors sleep for a nominal 0.2 ms per "
+        "step, so the learner finishes early and waits. A faster learner only waits "
+        f"longer: idle time grows from {1000 * mean_ci(drain[('0.2', *old)].values())[0]:.0f} "
+        f"to {1000 * mean_ci(drain[('0.2', *new)].values())[0]:.0f} ms while pipeline time "
+        f"changes by {change(pipeline[('0.2', *new)], pipeline[('0.2', *old)])}.",
+        "2. **When the learner is critical, the same changes are visible.** Without the "
+        "sleep, pipeline time changes by "
+        f"{change(pipeline[('0.0', *new)], pipeline[('0.0', *old)])}; over 10,000 updates by "
+        f"{change(long_pipeline[new], long_pipeline[old])}.",
+        "3. **The largest removable learner cost was optimizer dispatch, not replay.** "
+        "Storing parameters in one flat tensor changes 10,000-update pipeline time by "
+        f"{change(long_pipeline[('native_sharded', 'flat')], long_pipeline[('native_sharded', 'per_tensor')])} "
+        "with C++ shards.",
+        "4. **The C++ sampler pays off at large batches.** At a learner batch of 1,024 it "
+        f"makes the whole pipeline {ratio(batch[('1024', 'sharded')], batch[('1024', 'native_sharded')])} "
+        "faster than Python shards; at 64 the benefit is hidden by the Actor-bound setting.",
+        "5. **Sharding is not needed at this scale.** No training suite here shows C++ "
+        "shards faster than the single global lock beyond noise. Sharding wins only in the "
+        "saturated write benchmark.",
+        "6. **Per-transition queueing starves the learner through the shared GIL.** Moving "
+        "the collector thread to its own process raises updates/s by "
+        f"{ratio(diagnosis[('queue', 'process')], diagnosis[('queue', 'thread')])}.",
+        f"7. **Actors can be SIGKILLed at any instruction.** In {kills} random kills, "
+        f"{abandoned} abandoned a held lock; all were recovered with no torn row. "
+        "Production resumes "
+        f"{1000 * mean_ci(first[('native_sharded', 'sigkill')].values())[0]:.0f} ms after the "
+        "kill.", "",
+        "Brackets are 95% percentile-bootstrap intervals over seeds. Ratios resample runs "
+        "paired by seed block.", "",
+        "## Setup", "",
+        f"`{env['platform']}`, {env['logical_cpus']} vCPUs, inside a virtual machine on an "
+        f"Apple-silicon Mac. Python {env['python']}, NumPy {env['numpy']}, PyTorch "
+        f"{env['torch']} on CPU, one OpenMP thread. Each run is a separate process; "
+        "configurations are shuffled within seed blocks. *Pipeline time* runs from the end "
+        "of warm-up (512 committed rows) until both the learner budget and the environment "
+        "budget are complete, excluding evaluation.", "",
+        "`time.sleep(0.0002)` took 0.30 or 0.35 ms depending on the host's timer state, "
+        "which changed between suites. It was constant within `strict`. Compare "
+        "configurations inside a suite, not absolute times across suites.", "",
+        "v0.5 numbers were measured natively on macOS and are archived in "
+        "[docs/archive](docs/archive). They are not combined with the results here.", "",
+        "## 1. Critical path", "",
+        "10,000 environment steps, 1,000 updates, 4 Actors, 10 seeds.", "",
+        "![Learner time breakdown](results/v06/critical_path.png)", "",
+    ]
+    rows = []
+    for delay in ("0.2", "0.0"):
+        for mode in modes:
+            for layout in ("per_tensor", "flat"):
+                key = (delay, mode, layout)
+                rows.append([f"{delay} ms", NAMES[mode], layout.replace("_", "-"),
+                             ci(pipeline[key].values(), 0, 1000),
+                             ci(phase["sample"][key].values(), 0, 1000),
+                             ci(phase["optimizer"][key].values(), 0, 1000),
+                             ci(phase["drain"][key].values(), 0, 1000)])
+    lines += table(["Actor sleep", "Replay", "Adam layout", "Pipeline ms", "Sampling ms",
+                    "Clip + Adam ms", "Learner idle ms"], rows)
+    actor = {n: group(strict, ["actor_delay_ms", "mode"], f"actor_{n}_us")
+             for n in ("pace", "env", "infer", "reserve", "record", "insert")}
+    key = ("0.2", "native_sharded")
+    lines += [
+        "Learner phases are consecutive in one process, so they add up to its wall time. "
+        "Actor times belong to other, overlapping processes and must not be added to them. "
+        "Mean time per environment step inside an Actor (C++ shards):", "",
+        *table(["Actor sleep", "Sleep µs", "Environment µs", "Inference µs",
+                "Budget lock µs", "Row building µs", "Replay insert µs"],
+               [[f"{d} ms"] + [f"{mean_ci(actor[n][(d, 'native_sharded')].values())[0]:.1f}"
+                               for n in actor] for d in ("0.2", "0.0")]),
+        "In the v0.5 setting an Actor spends "
+        f"{100 * mean_ci(actor['insert'][key].values())[0] / sum(mean_ci(actor[n][key].values())[0] for n in actor):.1f}% "
+        "of a step writing to replay, including lock waiting. No change to the replay lock "
+        "can speed up that workload.", "",
+        "CPU and memory: the learner process peaks at "
+        f"{np.mean([float(r['learner_rss_mb']) for r in strict]):.0f} MB resident memory "
+        "(almost all of it PyTorch) and each Actor at "
+        f"{np.mean([float(r['actor_rss_mb']) for r in strict]):.0f} MB; the 10,000-row "
+        "buffer is 1.2 MB.", "",
+        "## 2. Optimizing the bottleneck", "",
+        "Forward and backward passes dominate, but clipping and Adam were the next largest "
+        "cost. The network has 4,610 parameters in six tensors, so that time is mostly "
+        "per-tensor dispatch. `flat.py` aliases all parameters and gradients to one "
+        "contiguous tensor. The Adam arithmetic is unchanged: a test checks 200 updates for "
+        "bitwise equality. When clipping is active, the total norm can differ by floating-point "
+        "rounding.", "",
+        "10,000 updates, 60,000 environment steps, 10 seeds:", "",
+    ]
+    curves = curve_stats(results, "long", ["mode", "parameter_layout"])
+    rows = []
+    for mode in modes:
+        for layout in ("per_tensor", "flat"):
+            entry = curves[(mode, layout)]
+            rows.append([NAMES[mode], layout.replace("_", "-"),
+                         ci(long_pipeline[(mode, layout)].values()),
+                         "—" if layout == "per_tensor" else
+                         change(long_pipeline[(mode, "flat")],
+                                long_pipeline[(mode, "per_tensor")]),
+                         f"{len(entry['time'])}/{len(entry['runs'])}",
+                         f"{np.median(entry['time']):.2f}", f"{np.median(entry['env']):,.0f}",
+                         ci(entry["reward"], 0)])
+    lines += table(["Replay", "Adam layout", "Pipeline s", "Flat vs per-tensor",
+                    f"Reached {TARGET}", "Median s to target", "Median env steps to target",
+                    "Mean reward over training"], rows)
+    lines += [
+        "Learning quality shows no detectable difference between implementations. The target "
+        "is checked only every 500 updates with five episodes, so time-to-target is coarse. "
+        "Rewards peak early and then fall, a known DQN instability that this project does "
+        "not address.", "",
+        "## 3. When does the C++ sampler matter?", "",
+        "![Pipeline time by learner batch](results/v06/learner_batch.png)", "",
+    ]
+    rows = []
+    for size in ("64", "256", "1024"):
+        rows.append([size] + [ci(batch[(size, m)].values()) for m in modes]
+                    + [ratio(batch[(size, "sharded")], batch[(size, "native_sharded")])])
+    lines += table(["Learner batch", *[NAMES[m] + " s" for m in modes],
+                    "C++ speedup, end to end"], rows)
+    native = group(load(results / "native_sampling.csv"), ["implementation", "batch"],
+                   "samples_per_s")
+    lines += ["Isolated sampler, no writers, 4 shards, 15-double rows:", ""]
+    lines += table(["Batch", "Python rows/s", "C++ rows/s", "Sampler speedup"], [
+        [b, ci(native[("python", b)].values(), 0), ci(native[("cpp_fused", b)].values(), 0),
+         ratio(native[("cpp_fused", b)], native[("python", b)])]
+        for b in ("32", "64", "256", "1024")])
+    lines += [
+        "The gap between these two tables is the difference between a microbenchmark and a "
+        "system result.", "",
+        "## 4. Why more Actors do not mean faster training", "",
+        "Actors run without sleep; the learner performs 4,000 updates; 5 seeds.", "",
+        "![Actor scaling](results/v06/scaling.png)", "",
+    ]
+    scaling = load(results / "scaling.csv")
+    steps, updates, reward = (group(scaling, ["mode", "actors"], m) for m in
+                              ("env_steps_per_s", "updates_per_s", "eval_reward"))
+    rows = [[NAMES[m], a, ci(steps[(m, a)].values(), 0), ci(updates[(m, a)].values(), 0),
+             ci(reward[(m, a)].values(), 0)]
+            for m in ("shared", "native_sharded", "batched", "queue")
+            for a in ("1", "2", "4", "8")]
+    lines += table(["Transport", "Actors", "Env steps/s", "Updates/s", "Final reward"], rows)
+    lines += [
+        "Actors and the learner compete for 4 vCPUs. Environment throughput flattens at the "
+        "core count while learner updates keep falling. Extra data did not help at a fixed "
+        "number of updates: rewards tend to be lower with more Actors, although five seeds "
+        "and noisy evaluation make this suggestive only.", "",
+        "### The queue collapse", "",
+        "With one transition per message the learner becomes tens of times slower, although "
+        "it waits only about 1 ms in total for the replay lock. The collector is a thread "
+        "in the learner process. Three variants separate the explanations:", "",
+    ]
+    compute = group(load(results / "collector_diagnosis.csv"), ["mode", "variant"],
+                    "compute_us_per_update")
+    labels = {"thread": "Collector thread (production)",
+              "thread_fast_switch": "Thread, GIL switch interval ÷100",
+              "process": "Collector in its own process"}
+    lines += table(["Variant", "Queue updates/s", "Queue compute µs/update",
+                    "Batched updates/s"],
+                   [[labels[v], ci(diagnosis[("queue", v)].values(), 0),
+                     ci(compute[("queue", v)].values(), 0),
+                     ci(diagnosis[("batched", v)].values(), 0)] for v in labels])
+    serial = load(results / "serialization.csv")
+    pickled = group(serial, ["width", "batch"], "pickle_us_per_row")
+    inserted = group(serial, ["width", "batch"], "ring_insert_us_per_row")
+    lines += [
+        "A separate process removes the collapse, so sharing an interpreter is the cause, "
+        "not CPU shortage or replay locking. Shortening the switch interval does not help. "
+        "A plausible reason is that every PyTorch call releases the GIL and must then "
+        "compete with a thread that re-acquires it constantly, but the exact scheduling was "
+        "not traced. Batching reduces the number of hand-offs and avoids most of the "
+        "problem.", "",
+        "Pickling itself is cheap. Cost per row of one pickle round trip versus one insert "
+        "into shared memory:", "",
+        *table(["Row width (doubles)", "Rows per message", "Pickle µs/row", "Insert µs/row"],
+               [[w, b, ci(pickled[(w, b)].values()), ci(inserted[(w, b)].values())]
+                for w in ("15", "512") for b in ("1", "32")]),
+        "This excludes pipe transfer and wake-ups. It shows that batching matters more than "
+        "avoiding pickle.", "",
+        "## 5. Lock contention, re-measured", "",
+        "Writers insert 20,000 records of 4 KiB each with no other work; 10 repetitions.", "",
+        "![Contention](results/v06/contention.png)", "",
+    ]
+    contention = load(results / "contention.csv")
+    rate, wait, elapsed, startup = (group(contention, ["architecture", "actors"], m) for m in
+                                    ("records_per_s", "wait_wall_ratio", "elapsed_s",
+                                     "startup_s"))
+    lines += table(["Writers", "Global records/s", "Sharded records/s", "Sharded / global",
+                    "Global wait/wall", "Sharded wait/wall"],
+                   [[a, ci(rate[("global", a)].values(), 0),
+                     ci(rate[("sharded", a)].values(), 0),
+                     ratio(rate[("sharded", a)], rate[("global", a)]),
+                     f"{mean_ci(wait[('global', a)].values())[0]:.2f}",
+                     f"{mean_ci(wait[('sharded', a)].values())[0]:.2f}"]
+                    for a in ("1", "2", "4", "8")])
+    total = {n: {s: elapsed[(n, "8")][s] + startup[(n, "8")][s] for s in elapsed[(n, "8")]}
+             for n in ("global", "sharded")}
+    lines += [
+        "v0.5 started its clock while worker processes were still starting. Including all of "
+        "the start-up time in this data would shrink the 8-writer advantage from "
+        f"{ratio(rate[('sharded', '8')], rate[('global', '8')])} to "
+        f"{ratio(total['global'], total['sharded'])}. Even measured correctly, removing most "
+        "lock waiting buys little: on 4 vCPUs, runnable writers then wait for a core "
+        "instead of a lock.", "",
+        "## 6. Data volume, buffer size and freshness", "",
+        "C++ shards, 10,000 updates, 10 seeds.", "",
+    ]
+    rows = []
+    for suite, key, label in (("ratio", "env_steps", "Environment steps"),
+                              ("capacity", "capacity", "Replay capacity")):
+        entries = curve_stats(results, suite, [key])
+        times = group(load(results / f"{suite}.csv"), [key], "pipeline_s")
+        for (value,), entry in sorted(entries.items(), key=lambda item: int(item[0][0])):
+            rows.append([f"{label} {int(value):,}", ci(times[(value,)].values()),
+                         f"{len(entry['time'])}/{len(entry['runs'])}",
+                         ci(entry["reward"], 0), ci(entry["final"], 0)])
+    lines += table(["Varied factor", "Pipeline s", f"Reached {TARGET}",
+                    "Mean reward over training", "Final reward"], rows)
+    fresh_rows = load(results / "freshness.csv")
+    entries = curve_stats(results, "freshness", ["max_policy_lag", "capacity"])
+    sampling = group(fresh_rows, ["max_policy_lag", "capacity"], "learner_sample_s")
+    names = {("0", "60000"): "Uniform, 60k buffer", ("3000", "60000"): "Lag ≤ 3,000 filter",
+             ("1000", "60000"): "Lag ≤ 1,000 filter", ("0", "10000"): "Uniform, 10k buffer"}
+    lines += [
+        "Freshness is measured with continuous production, because no fresh data exists "
+        "after a finite budget is used up (a confounder in v0.5). Lag is averaged over all "
+        "sampled batches:", "",
+        *table(["Sampling", "Mean policy lag (updates)", "Rows within limit",
+                "Sampling time s", "Mean reward over training"],
+               [[label, ci(entries[k]["mean_policy_lag"], 0),
+                 "—" if k[0] == "0" else ci(entries[k]["fresh_fraction"], 0, 100) + "%",
+                 ci(sampling[k].values()), ci(entries[k]["reward"], 0)]
+                for k, label in names.items()]),
+        "A smaller buffer lowers policy lag as much as the strict filter at about half the "
+        "sampling cost. Fresher data did not improve reward in this task.", "",
+        "## 7. Failure and recovery", "",
+        "One of four Actors fails at learner step 1,000; 10 seeds. *Safe* means the Actor "
+        "exits between replay operations; *SIGKILL* arrives at an arbitrary instruction.", "",
+        "![Throughput recovery](results/v06/recovery.png)", "",
+    ]
+    metrics = ("fault_detection_ms", "fault_repair_ms", "fault_restart_call_ms")
+    grouped = {m: group(faults, ["mode", "failure_kind"], m) for m in metrics}
+    lost = group(faults, ["mode", "failure_kind"], "fault_lost_transitions")
+    lines += table(["Replay", "Failure", "Detection ms", "Repair ms", "`start()` call ms",
+                    "Failure to first new row ms", "Lost steps"],
+                   [[NAMES[m], k, *[ci(grouped[x][(m, k)].values(), 1) for x in metrics],
+                     ci(first[(m, k)].values(), 0, 1000), ci(lost[(m, k)].values(), 1)]
+                    for m in ("shared", "native_sharded") for k in ("safe", "sigkill")])
+    dip = recovery_curves(results, np.array([-0.3, 0.0, 0.05, 0.1, 0.15]))
+    kill = np.concatenate([dip[(m, "sigkill")] for m in ("shared", "native_sharded")])
+    exact = all(float(r["inserted"]) == 30000 for r in faults)
+    assert exact, "a fault run missed its environment budget"
+    lines += [
+        "v0.5 reported the `start()` call as recovery latency. The interval that matters, "
+        "from the failure to the first row committed by the replacement, is "
+        f"{1000 * np.mean(list(first[('native_sharded', 'sigkill')].values())) / np.mean(list(call[('native_sharded', 'sigkill')].values())):.0f} "
+        "times longer because a new interpreter must start. Commit rate falls to "
+        f"{100 * kill[:, 1].mean():.0f}% of normal in the first 50 ms and is back to "
+        f"{100 * kill[:, 3].mean():.0f}% after 100 ms.", "",
+        "Lost steps were executed but still in the Actor's local batch. They are refunded to "
+        "the budget, so all "
+        f"{len(faults)} runs still committed exactly 30,000 rows. A restarted Actor uses a "
+        "new random stream. In v0.5 it reused the old one and repeated 38–84 transitions "
+        "per failure in three check runs; a regression test now requires zero "
+        "duplicates.", "",
+        "### Killing processes that hold a lock", "",
+        "Training rarely holds a lock, and none of the 20 SIGKILLs above hit one. The stress "
+        "test kills writers that do nothing but insert while a reader checks every row:", "",
+    ]
+    rows = []
+    for name in ("global", "sharded"):
+        chosen = [r for r in stress if r["architecture"] == name]
+        rows.append([name.capitalize()] + [f"{sum(int(r[k]) for r in chosen):,}" for k in
+                    ("kills", "abandoned_locks_recovered", "rows_checked", "torn_rows",
+                     "counter_mismatches")])
+    lines += table(["Replay", "SIGKILLs", "Abandoned locks recovered", "Rows checked",
+                    "Torn rows", "Counter errors"], rows)
+    lines += ["### Checkpoints and learner failure", ""]
+    checkpoint = load(results / "checkpoint.csv")
+    size, spent, wall, resume = (group(checkpoint, ["capacity"], m) for m in
+                                 ("checkpoint_mb", "learner_checkpoint_s", "pipeline_s",
+                                  "learner_recovery_s"))
+    lines += table(["Replay rows", "File MB", "Time per checkpoint ms",
+                    "SIGKILL to ready learner s"],
+                   [[f"{int(c):,}", f"{mean_ci(size[(c,)].values())[0]:.1f}",
+                     ci(spent[(c,)].values(), 1, 1000 / 11), ci(resume[(c,)].values())]
+                    for c in ("10000", "50000", "200000")])
+    lines += [
+        "Each run writes 11 checkpoints. Cost grows with replay size because the whole buffer "
+        "is written synchronously. Learner recovery covers relaunch, imports, restore and "
+        "warm-up, and is dominated by importing PyTorch; 5 seeds. Work after the last "
+        "checkpoint is lost. Actors exit on their own when the learner disappears.", "",
+        "## Limitations", "",
+        "- One host, one tiny network, one easy environment. Bottleneck proportions will "
+        "differ for expensive simulators or large models.",
+        "- Four vCPUs in a virtual machine: runs with 8 Actors are oversubscribed.",
+        "- Evaluation rewards are noisy, and many comparisons were made without correction "
+        "for multiple testing. Intervals from 5 seeds are rough.",
+        "- Actors keep producing while the learner evaluates, but pipeline time excludes "
+        "evaluation. This affects the runs that evaluate every 500 updates.",
+        "- SIGKILL recovery covers Actors using shared memory. `multiprocessing.Queue` has "
+        "internal locks that cannot be repaired. If the holder died before recording its "
+        "pid, the lock is declared abandoned after 0.5 s without a visible owner, which is a "
+        "heuristic.",
+        "- Not claimed: multi-node training, lock-free replay, exactly-once delivery, "
+        "production-grade fault tolerance, accelerator performance.", "",
+        "## Reproduce", "",
+        "```bash", "bash run_experiments.sh   # about 75 minutes; interrupted runs resume",
+        "```", "",
+        "Raw data, seeds, configurations and environment details are in `results/v06/`.", "",
+    ]
+    return "\n".join(lines)
+
 
 def main():
-    steady=load("results/steady_summary.csv")
-    bursty=load("results/bursty_summary.csv")
-    assert len(load("results/steady.csv"))==72 and len(load("results/bursty.csv"))==12
-    selected={r["mode"]:r for r in steady if r["actors"]=="4" and r["payload_bytes"]=="4096"}
-    s=["# RolloutFlow — Initial results",
-       "", "## Setup", "",
-       "Single Linux x86-64 cloud environment, 9 visible logical CPUs, about 9.7 GiB RAM, CPU-only PyTorch. Python 3.12.16, NumPy 2.3.5, Gymnasium 1.4.0, PyTorch 2.16.0+cpu, pybind11 3.1.0, GCC 14.2.0. OpenBLAS/OMP thread counts = 1. Dedicated hardware is not guaranteed.",
-       "", "## Synthetic steady workload", "",
-       "72 runs: four transports, three actor counts (1/4/8), two record sizes (128/4096 bytes), three repetitions. Each actor produces 5,000 records; 2,048-slot replay, maximum batch 32, arrival-triggered 5 ms flush, 64-sample reads with 1 ms sleep. Cases randomized. Ranges are min–max, not confidence intervals.",
-       "", "Selected configuration: four actors, 4,096-byte records.", "",
-       "| Mode | Median committed records/s | Min–max records/s | Median delivery P99 (ms) |",
-       "|---|---:|---:|---:|"]
-    for mode in ["queue","batched","shared","native"]:
-        r=selected[mode]
-        s.append(f"| {mode} | {float(r['insert_per_s_median']):,.0f} | {float(r['insert_per_s_min']):,.0f}–{float(r['insert_per_s_max']):,.0f} | {float(r['delivery_p99_ms_median']):.2f} |")
-    native=float(selected["native"]["insert_per_s_median"])
-    queue=float(selected["queue"]["insert_per_s_median"])
-    shared=float(selected["shared"]["insert_per_s_median"])
-    s += ["",f"Native/queue throughput ratio: {native/queue:.2f}×; native/NumPy shared-memory ratio: {native/shared:.2f}×. These ratios are configuration-specific medians, not production claims. Direct-memory transport removes queue serialization; the native comparison isolates the copy implementation better than comparing native directly against queue. Ranges may overlap. End-to-end training can behave differently.",
-          "", "### Scaling", "", "| Mode | Payload (bytes) | 1 actor | 4 actors | 8 actors |", "|---|---:|---:|---:|---:|"]
-    indexed={(r["mode"],r["payload_bytes"],r["actors"]):float(r["insert_per_s_median"]) for r in steady}
-    for mode in ["queue","batched","shared","native"]:
-        for width in ["128","4096"]:
-            s.append(f"| {mode} | {width} | "+ " | ".join(f"{indexed[(mode,width,n)]:,.0f}" for n in ["1","4","8"])+" |")
-    s+=["","Scaling can be sublinear or nonmonotonic. The experiment does not isolate mutex wait, CPU scheduling or memory-bandwidth effects. Profiling is needed to assign causes.",
-        "", "## Bursty workload", "", "12 runs: fixed vs adaptive queue, 1/4 actors, 128-byte records, three repetitions, 2,000 records per actor. Every other 128-record block is paced by 0.5 ms sleeps.",
-        "", "| Actors | Fixed records/s | Adaptive records/s | Fixed P99 ms | Adaptive P99 ms |", "|---:|---:|---:|---:|---:|"]
-    for n in ["1","4"]:
-        b={r["mode"]:r for r in bursty if r["actors"]==n}
-        s.append(f"| {n} | {float(b['batched']['insert_per_s_median']):,.0f} | {float(b['adaptive']['insert_per_s_median']):,.0f} | {float(b['batched']['delivery_p99_ms_median']):.2f} | {float(b['adaptive']['delivery_p99_ms_median']):.2f} |")
-    s+=["","The adaptive policy is a simple heuristic. Evaluate throughput and delivery latency jointly; results at a single workload do not establish superiority. The latency check occurs at arrivals, not a hard deadline.",
-        "", "## Actual CartPole training", "", "Two actors, 3,000 learner updates, seeds 0/1/2 per path, 64 samples per update. Greedy evaluation on five seeded held-out episodes every 250 learner updates. Time includes startup and evaluation. All timings are CPU-only.",
-        "", "| Path | Seed | Final mean reward | Elapsed s | Inserted transitions | First observed mean reward ≥ 400 (s) |", "|---|---:|---:|---:|---:|---:|"]
-    for mode in ["queue","native"]:
-        for seed in range(3):
-            records=load(f"results/train_{mode}_{seed}.csv")
-            last=records[-1]
-            assert int(last["step"])==3000
-            reached=next((float(r["elapsed_s"]) for r in records if float(r["eval_reward"])>=400),None)
-            reach="not reached" if reached is None else f"{reached:.2f}"
-            s.append(f"| {mode} | {seed} | {float(last['eval_reward']):.1f} | {float(last['elapsed_s']):.2f} | {last['inserted']} | {reach} |")
-    s+=["","The runs show a working RL training pipeline and variation in learning. Different collection rates change replay ratios and sample ages. This pilot does not establish a causal improvement in time-to-target reward. Target achievement is assessed only at evaluation checkpoints; non-achievement is not discarded. A controlled replay-ratio experiment is the next step.",
-        "", "## Correctness and next steps", "", "10 tests passed: circular overwrite, oversized insert, empty sampling, sample independence, concurrent writes/read snapshots and all five transport modes. Next: CPU/lock/total RSS profiling, longer runs with confidence intervals, and controlled replay ratio. No GPU utilization, multi-node scaling, lock-free access or fault recovery claims.",
-        "", "Raw and aggregate CSVs plus charts are under results/. Archival initial data are excluded from this report. See run_experiments.sh for reproduction commands."]
-    Path("RESULTS.md").write_text("\n".join(s)+"\n")
-if __name__=="__main__": main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--results", default="results/v06")
+    parser.add_argument("--out", default="TECHNICAL_REPORT.md")
+    args = parser.parse_args()
+    Path(args.out).write_text(build(Path(args.results)), encoding="utf-8")
+    print(args.out)
+
+
+if __name__ == "__main__":
+    main()

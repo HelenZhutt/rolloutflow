@@ -1,19 +1,17 @@
 #!/usr/bin/env bash
-# Sequential experiments; avoid running training alongside the synthetic benchmark.
+# Regenerate results/v06 and the technical report (about 75 minutes on 4 cores).
+# Interrupted training suites resume; delete results/v06 first for a clean run.
+# Close other applications: the suites measure wall time.
 set -euo pipefail
 cd "$(dirname "$0")"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 python build_native.py
 python -m pytest -q
-python -m rolloutflow.benchmark --modes queue batched shared native --actors 1 4 8 --widths 16 512 --records 5000 --repeats 3 --out results/steady.csv
-python -m rolloutflow.summarize results/steady.csv --out results/steady_summary.csv
-python -m rolloutflow.benchmark --modes batched adaptive --actors 1 4 --widths 16 --records 2000 --repeats 3 --workload bursty --out results/bursty.csv
-python -m rolloutflow.summarize results/bursty.csv --out results/bursty_summary.csv
-for mode in queue native; do
-    for seed in 0 1 2; do
-        python -m rolloutflow.train --mode "$mode" --steps 3000 --seed "$seed" --out "results/train_${mode}_${seed}.csv"
-    done
-done
-python -m rolloutflow.plot benchmark results/steady.csv results/steady.png
-python -m rolloutflow.plot benchmark results/bursty.csv results/bursty.png
-python -m rolloutflow.plot training 'results/train_*_[012].csv' results/training.png
+python -m rolloutflow.experiments
+python -m rolloutflow.experiments --suites serialization
+python -m rolloutflow.contention --actors 1 2 4 8 --repeats 10 --out results/v06/contention.csv
+python -m rolloutflow.native_benchmark --capacity 8192 --width 15 --shards 4 --batches 32 64 256 1024 --iterations 1000 --repeats 10 --out results/v06/native_sampling.csv
+python -m rolloutflow.collector_diagnosis --repeats 5
+python -m rolloutflow.kill_stress --rounds 50 --seeds 4
+python -m rolloutflow.figures
+python -m rolloutflow.report

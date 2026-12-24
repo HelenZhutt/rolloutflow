@@ -6,6 +6,7 @@ import os
 import queue
 import time
 import numpy as np
+import psutil
 from .transport import Transport, Collector, Batcher, MODES
 
 def producer(t, gate, ready, stats, actor, n, workload):
@@ -29,13 +30,16 @@ def percentile(values, p):
 
 def run(mode, actors, n, width, capacity=2048, batch=32, workload="steady", seed=0):
     ctx = mp.get_context("spawn")
-    t = Transport(ctx, mode, capacity, width, batch)
+    t = Transport(ctx, mode, capacity, width, batch, actors=actors)
     gate, ready, stats = ctx.Event(), ctx.Queue(), ctx.Queue()
     collector = Collector(t, measure=True)
     workers = [ctx.Process(target=producer, args=(t, gate, ready, stats, i, n, workload))
                for i in range(actors)]
     for p in workers:
         p.start()
+    process = psutil.Process()
+    cpu_before = os.times()
+    peak_rss = 0
     sample_ms, delays = [], []
     samples = 0
     rng = np.random.default_rng(seed)
@@ -56,6 +60,14 @@ def run(mode, actors, n, width, capacity=2048, batch=32, workload="steady", seed
                 t.ring.sample(64, rng)
                 sample_ms.append((time.monotonic() - before) * 1000)
                 samples += 64
+            rss = process.memory_info().rss
+            for worker in workers:
+                if worker.pid and worker.is_alive():
+                    try:
+                        rss += psutil.Process(worker.pid).memory_info().rss
+                    except psutil.Error:
+                        pass
+            peak_rss = max(peak_rss, rss)
             time.sleep(0.001)
         elapsed = time.monotonic() - start
         for _ in workers:
@@ -65,16 +77,29 @@ def run(mode, actors, n, width, capacity=2048, batch=32, workload="steady", seed
             if p.exitcode != 0:
                 raise RuntimeError("worker did not exit cleanly")
         collector.close()
+        cpu_after = os.times()
+        cpu_s = ((cpu_after.user + cpu_after.system + cpu_after.children_user
+                  + cpu_after.children_system)
+                 - (cpu_before.user + cpu_before.system + cpu_before.children_user
+                    + cpu_before.children_system))
         delays.extend(collector.delays)
         if len(delays) != expected or t.ring.total() != expected:
             raise RuntimeError("incomplete accounting")
+        profile = t.ring.profile()
+        wall_ms = elapsed * 1000
         return dict(mode=mode, actors=actors, records_per_actor=n, width=width,
                     payload_bytes=width*8, capacity=capacity, batch=batch, workload=workload,
                     seed=seed, elapsed_s=elapsed, insert_per_s=expected/elapsed,
                     sampled_per_s=samples/elapsed, delivery_p50_ms=percentile(delays,50),
                     delivery_p95_ms=percentile(delays,95), delivery_p99_ms=percentile(delays,99),
                     sample_p50_ms=percentile(sample_ms,50), sample_p99_ms=percentile(sample_ms,99),
-                    samples=samples, ring_bytes=capacity*width*8)
+                    samples=samples, ring_bytes=capacity*width*8,
+                    lock_calls=profile["lock_calls"],
+                    lock_wait_ms=profile["lock_wait_ms"],
+                    lock_hold_ms=profile["lock_hold_ms"], copy_ms=profile["copy_ms"],
+                    wait_wall_ratio=profile["lock_wait_ms"] / wall_ms,
+                    cpu_s=cpu_s, cpu_cores_used=cpu_s/elapsed,
+                    peak_rss_mb=peak_rss/(1024*1024))
     finally:
         gate.set()
         for p in workers:
@@ -108,7 +133,7 @@ def main():
         for m,n,w,r in cases:
             result = run(m,n,a.records,w,a.capacity,a.batch,a.workload,r)
             if writer is None:
-                writer=csv.DictWriter(f,fieldnames=list(result))
+                writer=csv.DictWriter(f,fieldnames=list(result),lineterminator="\n")
                 writer.writeheader()
             writer.writerow(result)
             f.flush()

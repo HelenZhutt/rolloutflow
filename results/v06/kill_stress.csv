@@ -1,0 +1,9 @@
+architecture,seed,kills,abandoned_locks_recovered,rows_checked,torn_rows,counter_mismatches,reader_stuck
+global,0,100,32,4593280,0,0,False
+sharded,0,100,46,3292480,0,0,False
+global,1,100,29,4601216,0,0,False
+sharded,1,100,52,3293184,0,0,False
+global,2,100,24,4545536,0,0,False
+sharded,2,100,46,3274560,0,0,False
+global,3,100,31,4625664,0,0,False
+sharded,3,100,48,3299584,0,0,False

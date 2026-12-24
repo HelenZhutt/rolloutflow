@@ -1,0 +1,2 @@
+mode,device,flow_control,actors,seed,step,elapsed_s,inserted,generated,sampled,replay_ratio,eval_reward,mean_policy_lag,policy_lag_p95,mean_sample_age_ms,fresh_fraction,sample_time_ms,loss,actor_restarts,actor_recovery_ms,checkpoint_recovery_ms
+native_sharded,cpu,none,4,2,1000,0.9598572910763323,10000,10000,64000,6.4,100.2,543.75,1000.0,527.2657870591502,1.0,84.02442093938589,0.34983497858047485,0,0.0,0.0

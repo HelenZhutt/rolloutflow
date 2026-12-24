@@ -4,7 +4,8 @@ import time
 import pytest
 from rolloutflow.transport import Transport, Batcher, Collector
 
-@pytest.mark.parametrize("mode",["queue","batched","shared","native","adaptive"])
+@pytest.mark.parametrize("mode",["queue","batched","shared","native","adaptive",
+                                 "sharded","native_sharded","per_actor"])
 def test_all_transports(mode):
     t=Transport(mp.get_context("spawn"),mode,16,4,batch=4)
     collector=Collector(t)

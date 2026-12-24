@@ -3,23 +3,38 @@ import queue
 import time
 import threading
 import numpy as np
-from .replay import ReplayRing
+from .replay import ReplayRing, ShardedReplay, PerActorReplay
 
-MODES = ("queue", "batched", "shared", "native", "adaptive")
+MODES = ("queue", "batched", "shared", "native", "adaptive", "sharded",
+         "native_sharded", "per_actor")
 
 class Transport:
-    def __init__(self, ctx, mode, capacity, width, batch=32, max_wait_ms=5.0):
+    def __init__(self, ctx, mode, capacity, width, batch=32, max_wait_ms=5.0,
+                 actors=1, shards=None):
         if mode not in MODES or batch < 1 or max_wait_ms <= 0:
             raise ValueError("invalid transport configuration")
         self.mode = mode
-        self.ring = ReplayRing(ctx, capacity, width, native=(mode == "native"))
+        if mode in ("sharded", "native_sharded"):
+            self.ring = ShardedReplay(ctx, capacity, width, shards or actors,
+                                      native=(mode == "native_sharded"),
+                                      producers=actors)
+        elif mode == "per_actor":
+            self.ring = PerActorReplay(ctx, capacity, width, actors, producers=actors)
+        else:
+            self.ring = ReplayRing(ctx, capacity, width, native=(mode == "native"),
+                                   producers=actors)
         self.queue = ctx.Queue(maxsize=128) if mode in ("queue", "batched", "adaptive") else None
         self.batch = 1 if mode == "queue" else batch
         self.max_wait = max_wait_ms / 1000
 
     def send(self, rows, stop=None):
         if self.queue is None:
-            return self.ring.insert(rows)
+            if self.mode in ("sharded", "native_sharded", "per_actor"):
+                # Every producer batch belongs to one actor. Actor id is the last
+                # field in both synthetic and CartPole records.
+                return self.ring.insert(rows, shard=int(rows[0, -1]),
+                                        producer=int(rows[0, -1]))
+            return self.ring.insert(rows, producer=int(rows[0, -1]))
         while stop is None or not stop.is_set():
             try:
                 self.queue.put(rows, timeout=0.1)
@@ -50,7 +65,7 @@ class Collector:
                     rows = self.transport.queue.get(timeout=0.05)
                 except queue.Empty:
                     continue
-                delays = self.transport.ring.insert(rows)
+                delays = self.transport.ring.insert(rows, producer=int(rows[0, -1]))
                 if self.measure:
                     self.delays.extend(delays.tolist())
         except BaseException as exc:
@@ -75,6 +90,7 @@ class Batcher:
         self.measure = measure
         self.last = None
         self.rate = None
+        self.flush_ns = 0
 
     def add(self, row):
         now = time.monotonic()
@@ -92,8 +108,10 @@ class Batcher:
 
     def flush(self):
         if self.pending:
+            before = time.perf_counter_ns()
             rows = np.asarray(self.pending, dtype=np.float64)
             delays = self.transport.send(rows, self.stop)
             if self.measure and delays is not None:
                 self.delays.extend(delays.tolist())
             self.pending.clear()
+            self.flush_ns += time.perf_counter_ns() - before

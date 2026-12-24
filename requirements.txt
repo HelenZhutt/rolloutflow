@@ -4,3 +4,4 @@ torch>=2.2
 pybind11>=2.11
 pytest>=8
 matplotlib>=3.7
+psutil>=5.9

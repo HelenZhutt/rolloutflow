@@ -4,3 +4,7 @@ __pycache__/
 *.dylib
 *.pyd
 .venv/
+*.egg-info/
+build/
+dist/
+private/
